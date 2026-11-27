@@ -1,5 +1,8 @@
 name: build
 
+permissions:
+  contents: write
+
 on:
   push:
     tags:
@@ -29,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake pkg-config \
-            libasound2-dev libjack-jackd2-dev libfreetype6-dev \
+            libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev \
             libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxcursor-dev \
             libgl1-mesa-dev mesa-common-dev libcurl4-openssl-dev
 
@@ -47,11 +50,11 @@ jobs:
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             cp -R "$ARTEFACTS/VST3/TapeDeck.vst3" dist/
             cp -R "$ARTEFACTS/AU/TapeDeck.component" dist/ 2>/dev/null || true
-            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-macOS.zip" TapeDeck.vst3 TapeDeck.component && cd ..
+            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-${{ matrix.name }}.zip" TapeDeck.vst3 TapeDeck.component && cd ..
           else
             cp -R "$ARTEFACTS/VST3/TapeDeck.vst3" dist/
             cp -R "$ARTEFACTS/LV2/TapeDeck.lv2" dist/ 2>/dev/null || true
-            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-Linux.zip" TapeDeck.vst3 TapeDeck.lv2 && cd ..
+            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-${{ matrix.name }}.zip" TapeDeck.vst3 TapeDeck.lv2 && cd ..
           fi
 
       - name: Upload artifact
