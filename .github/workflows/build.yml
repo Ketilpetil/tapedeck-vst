@@ -1,0 +1,70 @@
+name: build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+            artifact: tapedeck-macos
+          - name: linux
+            os: ubuntu-latest
+            artifact: tapedeck-linux
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config \
+            libasound2-dev libjack-jackd2-dev libfreetype6-dev \
+            libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxcursor-dev \
+            libgl1-mesa-dev mesa-common-dev libcurl4-openssl-dev
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --target TapeDeckVST_All -j
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          ARTEFACTS=build/TapeDeckVST_artefacts/Release
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            cp -R "$ARTEFACTS/VST3/TapeDeck.vst3" dist/
+            cp -R "$ARTEFACTS/AU/TapeDeck.component" dist/ 2>/dev/null || true
+            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-macOS.zip" TapeDeck.vst3 TapeDeck.component && cd ..
+          else
+            cp -R "$ARTEFACTS/VST3/TapeDeck.vst3" dist/
+            cp -R "$ARTEFACTS/LV2/TapeDeck.lv2" dist/ 2>/dev/null || true
+            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-Linux.zip" TapeDeck.vst3 TapeDeck.lv2 && cd ..
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*.zip
+
+      - name: Attach to GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: true

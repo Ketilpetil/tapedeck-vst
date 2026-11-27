@@ -1,0 +1,102 @@
+#pragma once
+#include <juce_audio_processors/juce_audio_processors.h>
+#include "../core/TapeDeck.h"
+#include "../core/ProModules.h"
+#include "../core/Effects.h"
+#include <array>
+#include <vector>
+
+namespace tr {
+
+//==============================================================================
+// TapeDeckVstAudioProcessor — VST3/AU-plugin av Transformators tape deck.
+//  - 4 decks, hver er samme tr::TapeDeck-klasse som i DAW-en (identisk DSP).
+//  - Intern rute-matrise (alltid synlig i editor): rad 0 = plugin-inngang,
+//    rad 1..4 = deck-utganger (post-Neve); kol 0..3 = deck-REC, kol 4 = utgang.
+//    Deck-til-deck går via forrige blokk (samme løsning som MixerEngine — trygt
+//    mot rundgang). Hver celle er en gain 0..1 (automaterbar).
+//  - Alle parametre er VST3-parametre (automaterbare fra host), inkl. REC,
+//    REV, LIVE, modus og varispeed-hastighet (speed) — pitch følger hastighet
+//    på samme måte som i DAW-en.
+//  - MIDI-pitch-modus per deck: speed = midiNoteToSpeed(note, root) — båndet
+//    antas å spille root (default C1 = MIDI 24). Ingen pitch-deteksjon.
+//    Monofon (siste tone latches); med POLY på fordeles inntil 4 holdte noter
+//    på de 4 decks. I MIDI-modus overstyrer noten speed-knappen.
+//  - Neve 1073/1081-kanalstripe per deck (ProModules) + limiter på master.
+//==============================================================================
+class TapeDeckVstAudioProcessor : public juce::AudioProcessor
+{
+public:
+    static constexpr int kNumDecks = 4;
+    static constexpr int kMatrixRows = kNumDecks + 1; // 0 = IN, 1..4 = deck 0..3
+    static constexpr int kMatrixCols = kNumDecks + 1; // 0..3 = REC deck 0..3, 4 = OUT
+
+    TapeDeckVstAudioProcessor();
+    ~TapeDeckVstAudioProcessor() override;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "TapeDeck"; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    // --- parameter-id-er og -hjelpere ---
+    static juce::String deckPrefix (int deck) { return "d" + juce::String (deck) + "_"; }
+    static juce::String mxId (int row, int col) { return "mx_" + juce::String (row) + "_" + juce::String (col); }
+    static juce::String rowName (int row);
+    static juce::String colName (int col);
+    float param (const juce::String& id) const noexcept;
+    bool paramBool (const juce::String& id) const noexcept { return param (id) > 0.5f; }
+
+    void eraseDeck (int deck); // VISK-knapp
+
+    std::unique_ptr<juce::AudioProcessorValueTreeState> apvts;
+
+    std::array<TapeDeck, (size_t) kNumDecks> decks;
+    std::array<Neve1073, (size_t) kNumDecks> neve;
+    Limiter limiter;
+    Compressor mcomp; // master-kompressor (før limiter)
+
+    // målere for GUI (dBFS / gain-reduksjon)
+    std::atomic<float> masterPeakDb { -200.0f };
+    std::atomic<float> compGrDb { 0.0f };
+    std::atomic<float> limGrDb { 0.0f };
+
+    // MIDI-tilstand
+    std::vector<int> heldNotes; // sortert stigende
+    int lastNote = -1;          // siste note-on (latch)
+    std::array<int, (size_t) kNumDecks> deckLastNote { -1, -1, -1, -1 };
+
+    // scratch (audio-tråd)
+    juce::AudioBuffer<float> inBuf;
+    std::array<juce::AudioBuffer<float>, (size_t) kNumDecks> deckIn, deckCh, prevDeckCh;
+    juce::AudioBuffer<float> masterBuf;
+
+    // cache for endringsdeteksjon (REC / båndlengde kaller ikke settere hver blokk)
+    std::array<bool, (size_t) kNumDecks> recCache { false, false, false, false };
+    std::array<double, (size_t) kNumDecks> loopCache { 8.0, 8.0, 8.0, 8.0 };
+
+private:
+    static juce::AudioProcessorValueTreeState::ParameterLayout makeLayout();
+    void applyDeckParams (int i, double hostLoopSec, double hostLoopPhase);
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TapeDeckVstAudioProcessor)
+};
+
+} // namespace tr
