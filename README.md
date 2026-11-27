@@ -46,7 +46,7 @@ your DAW:
 
 - **macOS**: copy `TapeDeck.vst3` to `~/Library/Audio/Plug-Ins/VST3/`
   (if your DAW only scans `~/Library/Audio/Plug-Ins/VST/`, put it there
-  too — Bitwig for example). The AU goes to
+  too). The AU goes to
   `~/Library/Audio/Plug-Ins/Components/`. If macOS complains, run
   `xattr -cr ~/Library/Audio/Plug-Ins/VST3/TapeDeck.vst3`.
 - **Linux (Ubuntu/Debian)**: copy `TapeDeck.vst3` to `~/.vst3/` and
