@@ -44,6 +44,7 @@ juce_add_plugin(TapeDeckVST
     COMPANY_NAME "Ketile"
     PLUGIN_MANUFACTURER_CODE "Ktle"
     FORMATS      ${PLUGIN_FORMATS}
+    LV2URI       "https://ketilepetil.github.io/tapedeck-vst"
     IS_SYNTH     FALSE
     NEEDS_MIDI_INPUT TRUE
     NEEDS_MIDI_OUTPUT FALSE
