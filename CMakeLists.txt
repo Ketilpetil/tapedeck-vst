@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(TapeDeckVST VERSION 0.1.0 LANGUAGES C CXX)
+project(TapeDeckVST VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,7 +40,7 @@ juce_add_plugin(TapeDeckVST
     PRODUCT_NAME "TapeDeck"
     BUNDLE_ID    "com.ketile.tapedeck"
     PLUGIN_CODE  "Tdk1"
-    VERSION      0.1.0
+    VERSION      0.2.0
     COMPANY_NAME "Ketile"
     PLUGIN_MANUFACTURER_CODE "Ktle"
     FORMATS      ${PLUGIN_FORMATS}

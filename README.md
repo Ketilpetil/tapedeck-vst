@@ -1,9 +1,9 @@
-# TapeDeck — VST3 / AU / LV2 tape-deck plugin (ALPHA)
+# TapeDeck — VST3 / AU / LV2 tape-deck plugin (BETA)
 
 > **This plugin is being developed for Weserbergland's fourth album
 > (working title "Tallin").**
 >
-> **This is an ALPHA version. Test it at your own risk.** Back up your
+> **This is a BETA version. Test it at your own risk.** Back up your
 > sessions before using it on anything important.
 
 TapeDeck is a 4-track tape-looper/saturator plugin. The tape engine is the
