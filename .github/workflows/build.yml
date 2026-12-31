@@ -47,11 +47,14 @@ jobs:
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             cp -R "$ARTEFACTS/VST3/TapeDeck.vst3" dist/
             cp -R "$ARTEFACTS/AU/TapeDeck.component" dist/ 2>/dev/null || true
-            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-${{ matrix.name }}.zip" TapeDeck.vst3 TapeDeck.component && cd ..
+            cp install.sh install-macos.command dist/
+            chmod +x dist/install.sh dist/install-macos.command
+            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-${{ matrix.name }}.zip" TapeDeck.vst3 TapeDeck.component install.sh install-macos.command && cd ..
           else
             cp -R "$ARTEFACTS/VST3/TapeDeck.vst3" dist/
             cp -R "$ARTEFACTS/LV2/TapeDeck.lv2" dist/ 2>/dev/null || true
-            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-${{ matrix.name }}.zip" TapeDeck.vst3 TapeDeck.lv2 && cd ..
+            cp install.sh dist/ && chmod +x dist/install.sh
+            cd dist && zip -r "TapeDeck-${{ github.ref_name }}-${{ matrix.name }}.zip" TapeDeck.vst3 TapeDeck.lv2 install.sh && cd ..
           fi
 
       - name: Upload artifact

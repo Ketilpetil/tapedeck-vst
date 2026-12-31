@@ -6,6 +6,24 @@
 > **This is a BETA version. Test it at your own risk.** Back up your
 > sessions before using it on anything important.
 
+## ⬇️ Download & install (2 minutes, no terminal needed)
+
+👉 **[Download TapeDeck v0.2.0-beta1](https://github.com/Ketilpetil/tapedeck-vst/releases/tag/v0.2.0-beta1)** — pick the zip for your OS (macOS or Linux).
+
+**macOS** (most DAWs):
+1. Download `TapeDeck-v0.2.0-beta1-macos.zip` and double-click it to unzip.
+2. Double-click **`install-macos.command`** in the unzipped folder (macOS may ask
+   permission the first time — click "OK"/"Allow").
+3. Open your DAW and **rescan plugins**. Done — TapeDeck appears as an effect/instrument plugin.
+
+**Linux**: download the linux zip, unzip, then run `./install.sh` from the unzipped
+folder in a terminal (or copy `TapeDeck.vst3` to `~/.vst3/` and `TapeDeck.lv2` to `~/.lv2/`).
+Then rescan plugins in your DAW.
+
+No Windows build yet. The build is unsigned: on macOS, if the plugin is blocked,
+the installer script already removes the quarantine flag — otherwise right-click
+the `.vst3` → "Open" once, or run `xattr -cr ~/Library/Audio/Plug-Ins/VST3/TapeDeck.vst3`.
+
 TapeDeck is a 4-track tape-looper/saturator plugin. The tape engine is the
 **same DSP code as the tape deck in the Transformator DAW**, so it behaves
 exactly like the hardware-inspired decks there: varispeed pitch (speed
