@@ -39,6 +39,28 @@ jobs:
       - name: Build
         run: cmake --build build --target TapeDeckVST_All -j
 
+      - name: Sign bundles (macOS, only when Developer ID secrets are set)
+        if: runner.os == 'macOS' && secrets.APPLE_CERTIFICATE != ''
+        shell: bash
+        env:
+          CERT_B64: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KC_PASS: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security list-keychains -d user -s "$KC" login.keychain
+          echo "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASS" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC"
+          security find-identity -v -p codesigning "$KC"
+          ARTEFACTS=build/TapeDeckVST_artefacts/Release
+          for b in "$ARTEFACTS/VST3/TapeDeck.vst3" "$ARTEFACTS/AU/TapeDeck.component"; do
+            [ -e "$b" ] && codesign --deep --force --options runtime --timestamp --sign "Developer ID Application" "$b"
+          done
+
       - name: Package
         shell: bash
         run: |
@@ -56,6 +78,22 @@ jobs:
             cp install.sh dist/ && chmod +x dist/install.sh
             cd dist && zip -r "TapeDeck-${{ github.ref_name }}-${{ matrix.name }}.zip" TapeDeck.vst3 TapeDeck.lv2 install.sh && cd ..
           fi
+
+      - name: Notarize + staple (macOS, only when Apple ID secrets are set)
+        if: runner.os == 'macOS' && secrets.APPLE_ID != ''
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_PW: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          cd dist
+          xcrun notarytool store-credentials "td-profile" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PW" --keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || \
+          xcrun notarytool store-credentials "td-profile" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PW"
+          xcrun notarytool submit "TapeDeck-${{ github.ref_name }}-macos.zip" --keychain-profile "td-profile" --wait
+          xcrun stapler staple TapeDeck.vst3 TapeDeck.component 2>/dev/null || true
+          rm -f "TapeDeck-${{ github.ref_name }}-macos.zip"
+          zip -r "TapeDeck-${{ github.ref_name }}-macos.zip" TapeDeck.vst3 TapeDeck.component install.sh install-macos.command
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

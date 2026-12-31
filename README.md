@@ -20,8 +20,10 @@
 folder in a terminal (or copy `TapeDeck.vst3` to `~/.vst3/` and `TapeDeck.lv2` to `~/.lv2/`).
 Then rescan plugins in your DAW.
 
-No Windows build yet. The build is unsigned: on macOS, if the plugin is blocked,
-the installer script already removes the quarantine flag — otherwise right-click
+No Windows build yet. macOS builds are **signed & notarized** when the
+maintainer has an Apple Developer ID configured (removes the Gatekeeper
+warning). If you get a "cannot be opened" warning anyway, the included
+installer script already removes the quarantine flag — otherwise right-click
 the `.vst3` → "Open" once, or run `xattr -cr ~/Library/Audio/Plug-Ins/VST3/TapeDeck.vst3`.
 
 TapeDeck is a 4-track tape-looper/saturator plugin. The tape engine is the
@@ -88,10 +90,15 @@ or a local checkout at `../JUCE`). CI builds releases automatically on tags
 
 ## License & credits
 
-- Freely distributable. Released under **GPL v3** (see [LICENSE](LICENSE)).
-- Built with **JUCE** (https://juce.com) — JUCE is © JUCE Ltd and is used
-  here under the GPL v3 (a commercial JUCE license is only needed if you
-  want to distribute closed-source; this project is open source).
-- Tape engine, Neve 1073/1081 emulation, compressor and limiter are original
-  code from the Transformator DAW project.
-- **Vibe-coded by Ketil Vestrum Einarsen with Mistral Large ("le chonk").**
+**Short version: free to use, modify and share — source code included.**
+Your music and DAW sessions are yours; the GPL covers the plugin *code*, not
+your audio output.
+
+| Component | License | Notes |
+|---|---|---|
+| TapeDeck plugin code (this repository) | **GPL v3** — see [LICENSE](LICENSE) | Free to use/share/modify. If you distribute a modified build, you must share its source (this repo already does). |
+| **JUCE** framework (fetched automatically at build time) | **GPL v3** — © JUCE Ltd | No fee for open-source use. A paid commercial JUCE license is only needed for closed-source distribution. Full text: https://www.gnu.org/licenses/gpl-3.0.html |
+| Everything else (tape engine, Neve 1073/1081 emulation, compressor, limiter, GUI) | Original code, GPL v3 | From the Transformator DAW project — no other third-party code is used. |
+
+See also [NOTICE.md](NOTICE.md). **Vibe-coded by Ketil Vestrum Einarsen with
+Mistral Large ("le chonk").**
