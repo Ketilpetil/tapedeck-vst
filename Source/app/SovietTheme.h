@@ -21,6 +21,23 @@ inline juce::Colour textDim  { 0xff8e939c }; // dempet tekst
 inline juce::Colour amber    { 0xffd9962e }; // CRT-rav (aksent)
 inline juce::Colour amberHot { 0xffffb347 };
 inline juce::Colour brick    { 0xffb0532f }; // mute/rød
+inline juce::Colour sky      { 0xff6fb7ff }; // v2.07: blå aksent (loop/markører/valg) — var ad-hoc spredt i viewene
+inline juce::Colour leaf     { 0xff6fbf5a }; // v2.07: grønn aksent (regioner/målere) — var ad-hoc
+inline juce::Colour hot      { 0xffff3b30 }; // v2.11: alarm-rød (klipping/opptak) — var ad-hoc spredt i viewene
+inline juce::Colour violet   { 0xff9b59b6 }; // v2.11: lilla aksent (pan/az/binaural/modulasjon)
+inline juce::Colour pink     { 0xffff2e88 }; // v2.11: rosa aksent
+
+// v2.11: felles skriftskala — bruk fontPx(px, bold) i stedet for ad-hoc FontOptions
+inline juce::Font fontPx (float px, bool bold = false)
+{
+    return juce::Font (juce::FontOptions { px, bold ? juce::Font::bold : juce::Font::plain });
+}
+
+// v2.45: monospace til seksjonsoverskrifter (vintage-pult)
+inline juce::Font fontMonoPx (float px, bool bold = false)
+{
+    return juce::Font (juce::FontOptions { "Menlo", px, bold ? juce::Font::bold : juce::Font::plain });
+}
 
 inline juce::String currentThemeName { "Soviet wave" };
 
@@ -119,6 +136,54 @@ inline void styleToggle (juce::Button& b, juce::Colour onCol) // TextButton OG T
     b.setColour (juce::TextButton::buttonOnColourId, onCol);
     b.setColour (juce::TextButton::textColourOffId, textDim);
     b.setColour (juce::TextButton::textColourOnId, bgDeep);
+}
+
+// v2.34: "Sovjetisk hardware møter topp-moderne DAW" — felles panel-tegning:
+// rundede hjørner, vertikal gradient (lys topp -> mørkere bunn, som børstet
+// metall), 1 px ramme, skruehode i hjørnene og en diskret topp-highlight.
+inline void drawPanel (juce::Graphics& g, juce::Rectangle<int> r, juce::Colour base,
+                       float corner = 6.0f, bool screws = true)
+{
+    auto rf = r.toFloat().reduced (0.5f);
+    juce::ColourGradient grad (base.brighter (0.10f), rf.getX(), rf.getY(),
+                                base.darker (0.22f), rf.getX(), rf.getBottom(), false);
+    g.setGradientFill (grad);
+    g.fillRoundedRectangle (rf, corner);
+    g.setColour (line.withAlpha (0.9f));
+    g.drawRoundedRectangle (rf, corner, 1.0f);
+    // topp-highlight (lys kant øverst — hardware følelse)
+    g.setColour (base.brighter (0.28f).withAlpha (0.55f));
+    g.drawLine (rf.getX() + corner, rf.getY() + 1.0f, rf.getRight() - corner, rf.getY() + 1.0f, 1.0f);
+    if (screws)
+        drawScrews (g, r, line);
+}
+
+// v2.34: chunky "+"-knapp (Bitwig-stil tom device-celle, men i sovjetisk metall):
+// stor glødene pluss midt på platen. glyph = "+" eller f.eks. "♪".
+inline void drawBigGlyphButton (juce::Graphics& g, juce::Rectangle<int> r,
+                                const juce::String& glyph, juce::Colour accent, bool hover)
+{
+    drawPanel (g, r, panel, 8.0f, true);
+    const auto rf = r.toFloat();
+    // v2.42: pluss enda mindre, med absolutt cap — ikke gigantisk i store celler
+    const float sz = glyph == "+" ? juce::jmin (juce::jmin (rf.getWidth(), rf.getHeight()) * 0.30f, 54.0f)
+                                  : juce::jmin (rf.getWidth(), rf.getHeight()) * 0.52f;
+    if (glyph == "+")
+    {
+        // tykk pluss tegnet som to avrundede rektangler — chunky hardware
+        const float t = sz * 0.28f;
+        const float cx = rf.getCentreX(), cy = rf.getCentreY();
+        g.setColour (accent);
+        if (hover) g.setColour (accent.brighter (0.35f));
+        g.fillRoundedRectangle (cx - sz / 2.0f, cy - t / 2.0f, sz, t, t * 0.5f);
+        g.fillRoundedRectangle (cx - t / 2.0f, cy - sz / 2.0f, t, sz, t * 0.5f);
+    }
+    else
+    {
+        g.setColour (hover ? accent.brighter (0.35f) : accent);
+        g.setFont (fontPx (sz, true));
+        g.drawText (glyph, rf, juce::Justification::centred);
+    }
 }
 
 } // namespace tr::theme

@@ -121,27 +121,32 @@ void PluginLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int w
     {
         using namespace theme;
         const float cx = x + width * 0.5f;
+        // spor: 10 px bredt
+        const float trackW = 10.0f;
         g.setColour (inset);
-        g.fillRoundedRectangle (cx - 3.0f, (float) y, 6.0f, (float) height, 3.0f);
+        g.fillRoundedRectangle (cx - trackW * 0.5f, (float) y, trackW, (float) height, 5.0f);
         g.setColour (line);
-        g.drawRoundedRectangle (cx - 3.0f, (float) y, 6.0f, (float) height, 3.0f, 1.0f);
+        g.drawRoundedRectangle (cx - trackW * 0.5f, (float) y, trackW, (float) height, 5.0f, 1.0f);
+        // ticks
         g.setColour (textDim.withAlpha (0.6f));
         for (int i = 0; i <= 10; ++i)
         {
             const float ty = (float) y + (float) height * i / 10.0f;
-            g.drawLine (cx - 6.0f, ty, cx - 4.0f, ty, 1.0f);
-            g.drawLine (cx + 4.0f, ty, cx + 6.0f, ty, 1.0f);
+            g.drawLine (cx - trackW * 0.5f - 3.0f, ty, cx - trackW * 0.5f - 1.0f, ty, 1.0f);
+            g.drawLine (cx + trackW * 0.5f + 1.0f, ty, cx + trackW * 0.5f + 3.0f, ty, 1.0f);
         }
+        // cap: 18 px bred (ca. 3 px luft til kantene i et 24 px spor), 12 px høy
+        const float capW = juce::jmin (18.0f, (float) width - 4.0f);
         const float fh = 12.0f;
-        const auto hat = juce::Rectangle<float> ((float) x + 1.0f, sliderPos - fh * 0.5f, (float) width - 2.0f, fh);
-        juce::ColourGradient hg (panelAlt.brighter (0.3f), hat.getX(), hat.getY(),
-                                 panelAlt.darker (0.3f), hat.getX(), hat.getBottom(), false);
+        const auto cap = juce::Rectangle<float> (cx - capW * 0.5f, sliderPos - fh * 0.5f, capW, fh);
+        juce::ColourGradient hg (panelAlt.brighter (0.3f), cap.getX(), cap.getY(),
+                                 panelAlt.darker (0.3f), cap.getX(), cap.getBottom(), false);
         g.setGradientFill (hg);
-        g.fillRoundedRectangle (hat, 2.0f);
+        g.fillRoundedRectangle (cap, 2.0f);
         g.setColour (juce::Colours::black.withAlpha (0.6f));
-        g.drawRoundedRectangle (hat, 2.0f, 1.2f);
+        g.drawRoundedRectangle (cap, 2.0f, 1.2f);
         g.setColour (amberHot);
-        g.fillRect (cx - (float) width * 0.32f, sliderPos - 1.5f, (float) width * 0.64f, 3.0f);
+        g.fillRect (cx - capW * 0.32f, sliderPos - 1.5f, capW * 0.64f, 3.0f);
         (void) slider;
         return;
     }
@@ -149,13 +154,30 @@ void PluginLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int w
     {
         using namespace theme;
         const float cy = y + height * 0.5f;
-        g.setColour (bgDeep);
-        g.fillRect ((float) x, cy - 2.0f, (float) width, 4.0f);
-        const float fw = 12.0f;
-        g.setColour (amber);
-        g.fillRect (sliderPos - fw * 0.5f, (float) y + 1.0f, fw, (float) height - 2.0f);
-        g.setColour (juce::Colours::black);
-        g.drawRect (sliderPos - fw * 0.5f, (float) y + 1.0f, fw, (float) height - 2.0f, 1.5f);
+        // spor: 10 px høyt
+        const float trackH = 10.0f;
+        g.setColour (inset);
+        g.fillRoundedRectangle ((float) x, cy - trackH * 0.5f, (float) width, trackH, 5.0f);
+        g.setColour (line);
+        g.drawRoundedRectangle ((float) x, cy - trackH * 0.5f, (float) width, trackH, 5.0f, 1.0f);
+        g.setColour (textDim.withAlpha (0.6f));
+        for (int i = 0; i <= 10; ++i)
+        {
+            const float tx = (float) x + (float) width * i / 10.0f;
+            g.drawLine (tx, cy - trackH * 0.5f - 3.0f, tx, cy - trackH * 0.5f - 1.0f, 1.0f);
+            g.drawLine (tx, cy + trackH * 0.5f + 1.0f, tx, cy + trackH * 0.5f + 3.0f, 1.0f);
+        }
+        // cap: 12 px bred, 18 px høy
+        const float capW = 12.0f, capH = juce::jmin (18.0f, (float) height - 2.0f);
+        const auto cap = juce::Rectangle<float> (sliderPos - capW * 0.5f, cy - capH * 0.5f, capW, capH);
+        juce::ColourGradient hg (panelAlt.brighter (0.3f), cap.getX(), cap.getY(),
+                                 panelAlt.darker (0.3f), cap.getX(), cap.getBottom(), false);
+        g.setGradientFill (hg);
+        g.fillRoundedRectangle (cap, 2.0f);
+        g.setColour (juce::Colours::black.withAlpha (0.6f));
+        g.drawRoundedRectangle (cap, 2.0f, 1.2f);
+        g.setColour (amberHot);
+        g.fillRect (sliderPos - 1.5f, cy - capH * 0.32f, 3.0f, capH * 0.64f);
         (void) slider;
         return;
     }

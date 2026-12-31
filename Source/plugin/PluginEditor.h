@@ -7,11 +7,14 @@
 
 namespace tr {
 
+class CompGraph; // definert i PluginEditor.cpp — grafisk overføringskurve for kompressoren
+
 //==============================================================================
 // TapeDeckVstEditor — samme "Soviet wave"-look som tape-decket i Transformator-DAW-en:
 // 4 deck-paneler med spolehjul, båndløype, LED-måler, LCD-pitchboks og symbolknapper
-// (REC/VISK/LIVE), Neve-rad per deck, og rute-matrisen ALLTID synlig som patch-bay
-// med messing-jacks.
+// (REC/VISK/LIVE/REV), Neve-rad per deck, rute-matrisen ALLTID synlig som patch-bay
+// med messing-jacks, mikser nederst (volum + pan per deck), master gain + kompressor
+// med makeup. MIDI-pitch og limiter ligger i koden men ikke i GUI (pr. nå).
 //==============================================================================
 class TapeDeckVstEditor : public juce::AudioProcessorEditor,
                          private juce::Timer
@@ -38,25 +41,23 @@ private:
     class DeckStrip;
     class MatrixPanel;
     class MeterPanel;
+    class MixerPanel;
 
     std::unique_ptr<PluginLookAndFeel> laf;
     std::unique_ptr<MatrixPanel> matrix;
     std::unique_ptr<MeterPanel> meterPanel;
+    std::unique_ptr<MixerPanel> mixerPanel;
+    std::unique_ptr<CompGraph> compGraph;
     std::array<std::unique_ptr<DeckStrip>, (size_t) TapeDeckVstAudioProcessor::kNumDecks> strips;
 
-    juce::ToggleButton polyB { "POLY" };
-    juce::Slider mgainS { juce::Slider::LinearVertical, juce::Slider::NoTextBox };  // vertikal fader som på deckene
-    juce::ToggleButton limB { "LIM" };
-    juce::Slider limThrS { juce::Slider::LinearVertical, juce::Slider::NoTextBox }; // vertikal fader
-    juce::Label mgainL { {}, "MASTER" };
-    juce::Label limL { {}, "LIM THR" };
+    // NB: MIDI-pitch (d{i}_midi/root/poly) og limiter (lim_*) kjører fortsatt i DSP
+    // og ligger fortsatt som parametre — de er bare fjernet fra GUI (fikses senere).
+    juce::Slider mgainS { juce::Slider::LinearVertical, juce::Slider::NoTextBox };  // står ved siden av OUT-målerne nederst
+    juce::Label mgainL { {}, "dB" };
     juce::Label masterHead { {}, "MASTER" };
     juce::Label compHead { {}, "COMP" };
     juce::ToggleButton mcB { "COMP" };
-    juce::Slider mcThrS { juce::Slider::LinearVertical, juce::Slider::NoTextBox };
-    juce::Label mcThrL { {}, "THR" };
-    juce::Label midiStatusL { {}, "" }; // MIDI-status: holdte noter + hva hver deck følger
-    juce::String lastMidiText;
+    juce::Label infoL { {}, "" }; // kort hjelpetekst nederst i venstre kolonne
 
     std::vector<std::unique_ptr<juce::Component>> ownedKnobs; // Knob-komponenter (slider + etikett)
     std::vector<std::unique_ptr<juce::Button>> ownedButtons;

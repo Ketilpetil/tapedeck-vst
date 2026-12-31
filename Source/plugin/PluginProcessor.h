@@ -23,6 +23,10 @@ namespace tr {
 //    Monofon (siste tone latches); med POLY på fordeles inntil 4 holdte noter
 //    på de 4 decks. I MIDI-modus overstyrer noten speed-knappen.
 //  - Neve 1073/1081-kanalstripe per deck (ProModules) + limiter på master.
+//  - Mikser per deck på master-bussen: volum (d{i}_vol) + constant-power pan
+//    (d{i}_pan). Plugin støtter mono OG stereo bus; pan brukes kun ved stereo
+//    utgang — i mono er L==R og pan ville svekket hard-panorert signal.
+//  - Master-kompressor med manuell makeup gain (mc_gain) før limiter.
 //==============================================================================
 class TapeDeckVstAudioProcessor : public juce::AudioProcessor
 {
@@ -74,7 +78,15 @@ public:
     Compressor mcomp; // master-kompressor (før limiter)
 
     // målere for GUI (dBFS / gain-reduksjon)
+    std::array<std::atomic<float>, (size_t) kNumDecks> deckPeakDbL { -200.0f, -200.0f, -200.0f, -200.0f };
+    std::array<std::atomic<float>, (size_t) kNumDecks> deckPeakDbR { -200.0f, -200.0f, -200.0f, -200.0f }; // post-Neve+OUT, per kanal — deck-LED
+    // post-mikser (matrise-OUT x VOL x fase x PAN), per kanal — mikser-meteret viser dette
+    std::array<std::atomic<float>, (size_t) kNumDecks> mixerPeakDbL { -200.0f, -200.0f, -200.0f, -200.0f };
+    std::array<std::atomic<float>, (size_t) kNumDecks> mixerPeakDbR { -200.0f, -200.0f, -200.0f, -200.0f };
     std::atomic<float> masterPeakDb { -200.0f };
+    std::atomic<float> masterPeakDbL { -200.0f }; // per kanal (etter limiter)
+    std::atomic<float> masterPeakDbR { -200.0f };
+    std::atomic<bool> masterClip { false };        // latches ved >= 0 dBFS; GUI leser+clearer
     std::atomic<float> compGrDb { 0.0f };
     std::atomic<float> limGrDb { 0.0f };
 
@@ -87,6 +99,13 @@ public:
     juce::AudioBuffer<float> inBuf;
     std::array<juce::AudioBuffer<float>, (size_t) kNumDecks> deckIn, deckCh, prevDeckCh;
     juce::AudioBuffer<float> masterBuf;
+    juce::AudioBuffer<float> dryBuf; // tørr kopi av master før kompressor (wet/dry, mc_wet)
+
+    // goniometer: dekimert ringbuffer av L/R — audio-tråd skriver, GUI leser via copyScope
+    juce::CriticalSection scopeLock;
+    std::array<float, 512> scopeL {}, scopeR {};
+    int scopeW = 0;
+    bool copyScope (float* dstL, float* dstR, int& w); // true hvis buffer ble kopiert
 
     // cache for endringsdeteksjon (REC / båndlengde kaller ikke settere hver blokk)
     std::array<bool, (size_t) kNumDecks> recCache { false, false, false, false };

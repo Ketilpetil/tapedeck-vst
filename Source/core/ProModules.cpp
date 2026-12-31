@@ -59,7 +59,7 @@ void Comp1176::process (juce::AudioBuffer<float>& buf, int start, int n)
         // detektor på max av kanaler (linket), via sidechain-HPF hvis valgt
         float m = 0.0f;
         for (int c = 0; c < chs; ++c)
-            m = jmax (m, std::fabs (buf.getSample (c, start + i)));
+            m = jmax (m, std::fabs (detSample (buf, c, start + i))); // v2.95: extKey mulig
         if (scMode > 0)
         {
             const float lp = scZ + scA * (m - scZ);
@@ -151,7 +151,13 @@ void CompModern::process (juce::AudioBuffer<float>& buf, int start, int n)
     for (int i = 0; i < n && 2 * i + 1 < (int) osBuf.size(); ++i)
     {
         float m;
-        if (chs > 1 && extSC)
+        if (extKey != nullptr) // v2.95: ekstern key fra valgt spor — overstyrer kanal-SC
+        {
+            m = 0.0f;
+            for (int c = 0; c < 2; ++c)
+                m = jmax (m, std::fabs (detSample (buf, c, start + i)));
+        }
+        else if (chs > 1 && extSC)
             m = std::fabs (buf.getSample (1, start + i)); // ekstern SC fra annen kanal
         else
         {
@@ -297,7 +303,7 @@ void Neve1073::process (juce::AudioBuffer<float>& buf, int start, int n)
     {
         for (int c = 0; c < chs; ++c)
         {
-            float x = buf.getSample (c, start + i);
+            float x = detSample (buf, c, start + i); // v2.95: extKey bytter detektor-kilde
             // klasse-A mic-pre: input-transformator + stegvis gain
             x = inXfmr.process (x * micGain, 0.15f + drive * 0.3f);
             // HPF (2x one-pole = 12 dB/okt)
@@ -616,7 +622,7 @@ void ReverbFDN::runCore (Core& c, float inL, float inR, float& outL, float& outR
         c.fbC = (float) std::pow (10.0, -3.0 * (c.len[0] / (float) sampleRate) / (0.2 + decay * 9.0));
     }
     const float fb = c.fbC;
-    float inMix = (inL + inR) * 0.5f * 0.25f;
+    float inMix = (inL + inR) * 0.5f * 0.55f; // v3.38h: hoyere wet (var 0.25 — for stille)
     for (int k = 0; k < N; ++k)
     {
         const float y = (2.0f / N) * sum - v[(size_t) k];
@@ -635,7 +641,7 @@ void ReverbFDN::runCore (Core& c, float inL, float inR, float& outL, float& outR
         outL += s * (k % 2 == 0 ? 1.0f : -1.0f);
         outR += s * (k % 2 == 0 ? -0.7f : 0.9f);
     }
-    outL *= 0.25f; outR *= 0.25f;
+    outL *= 0.5f; outR *= 0.5f; // v3.38h: wet makeup (var 0.25)
 }
 
 void ReverbFDN::process (juce::AudioBuffer<float>& buf, int start, int n)

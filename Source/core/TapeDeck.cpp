@@ -19,6 +19,9 @@ void TapeDeck::setLoopSeconds (double s)
     loop.assign ((size_t) jmax (1, (int) (s * sampleRate)), 0.0f);
     writePos = readPos = 0.0;
     spanLen = 0.0;
+    s0sm_ = s1sm_ = 0.0;
+    rpPrev_ = 0.0;
+    xf_ = 0;
     tape_ = false;
 }
 
@@ -39,6 +42,8 @@ void TapeDeck::setLoopSecondsKeep (double s)
     readPos *= scale;
     if (writePos >= newLen) writePos -= newLen;
     if (readPos >= newLen) readPos -= newLen;
+    s0sm_ *= scale;
+    s1sm_ *= scale;
     if (spanLen > 0.0)
     {
         spanLen *= scale;
@@ -77,6 +82,14 @@ void TapeDeck::setRecording (bool on) noexcept
                 readPos = writePos;
             }
             spanLen = len; // hele båndet looper når REC går av
+            overdub_ = true;
+        }
+        else if (tape_.load() && spanLen > 0.0 && ! loop.empty())
+        {
+            // andre REC = overdub: behold båndet, loopen starter med én gang,
+            // skriv fra nåværende avspillingsposisjon
+            writePos = readPos;
+            overdub_ = true;
         }
         else
         {
@@ -84,6 +97,7 @@ void TapeDeck::setRecording (bool on) noexcept
             writePos = 0.0;
             readPos = 0.0;
             spanLen = 0.0;
+            overdub_ = false;
         }
     }
     else
@@ -91,12 +105,25 @@ void TapeDeck::setRecording (bool on) noexcept
         if (liveSync_.load() && ! loop.empty())
         {
             spanLen = (double) loop.size(); // fortsett å loope hele båndet
+            s0sm_ = 0.0;
+            s1sm_ = spanLen;
+            rpPrev_ = 0.0;
+            xf_ = 0;
+        }
+        else if (overdub_)
+        {
+            // overdub ferdig: behold spanLen og readPos — loopen fortsetter sømløst
+            overdub_ = false;
         }
         else
         {
             readPos = 0.0;   // avspilling starter fra begynnelsen av båndet
             // loop kun det som faktisk ble tatt opp (ikke hele båndet med stillhet rundt)
             spanLen = jmin (writePos, (double) loop.size());
+            s0sm_ = 0.0;
+            s1sm_ = spanLen;
+            rpPrev_ = 0.0;
+            xf_ = 0;
         }
     }
 }
@@ -108,6 +135,10 @@ void TapeDeck::clear()
     tape_ = false;
     writePos = readPos = 0.0;
     spanLen = 0.0;
+    s0sm_ = s1sm_ = 0.0;
+    rpPrev_ = 0.0;
+    xf_ = 0;
+    overdub_ = false;
 }
 
 double TapeDeck::tapePosition() const noexcept
@@ -129,6 +160,14 @@ void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numS
     const double eat = jlimit (0.0, 1.0, eat_.load());
     const double sat = jlimit (0.0, 1.0, sat_.load());
     const bool rec = recording_.load();
+    if (! playing_.load() && ! rec) // STOP: båndet står stille, output = stillhet
+    {
+        buf.clear (startSample, numSamples);
+        outPeakDb.store (-200.0f);
+        return;
+    }
+    // "tapeLive" = eksisterende bånd som looper (også under overdub-REC)
+    const bool tapeLive = tape_.load() && spanLen > 0.0;
     float peak = 0.0f;
 
     for (int i = 0; i < numSamples; ++i)
@@ -136,14 +175,23 @@ void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numS
         const int idx = startSample + i;
         const float in = buf.getSample (0, idx);
 
-        // "spiser båndet": tilfeldige brå bursts der båndet kliker — dødt + pitch-glitch
+        // "spiser båndet": tilfeldige bursts — lengre (20–170 ms), dybde skalerer med eat
         if (! rec && eat > 0.0)
         {
             if (eatLeft > 0)
                 --eatLeft;
             else if (rnd.nextDouble() < eat * 0.0005)
-                eatLeft = (int) ((0.01 + rnd.nextDouble() * 0.12) * sampleRate); // 10–130 ms
+            {
+                eatLeft = (int) ((0.02 + rnd.nextDouble() * 0.15) * sampleRate); // 20–170 ms
+                eatDepth_ = (0.02 + rnd.nextDouble() * 0.12) * (0.3 + 0.7 * eat); // lav eat = grunnere dropp
+                eatGlideT_ = 0.25 + rnd.nextDouble() * 1.8; // pitch-glitch-mål for denne bursten
+            }
         }
+        // myk inn/ut av dropout (~10 ms) og slew på pitch-glitch — ingen harde klikk
+        const double eatTarget = (! rec && eatLeft > 0) ? eatDepth_ : 1.0;
+        eatGain_ += (eatTarget - eatGain_) * 0.002;
+        const double glideTarget = (! rec && eatLeft > 0) ? eatGlideT_ : 1.0;
+        eatGlide_ += (glideTarget - eatGlide_) * 0.01;
 
         // wow (0.8 Hz) + flutter (30 Hz) modulerer båndhastigheten
         lfoT += 1.0 / sampleRate;
@@ -153,7 +201,7 @@ void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numS
         if (reverse_.load() && ! rec)
             adv = -adv; // REVERSE: båndet løper baklengs ved avspilling
         if (! rec && eatLeft > 0)
-            adv *= 0.25 + rnd.nextDouble() * 1.8; // lesehastighet hopper (pitch-glitch)
+            adv *= eatGlide_; // lesehastighet hopper — nå slew'et, ikke per-sample-tilfeldig
 
         const int wi = (int) writePos % len;
         if (rec)
@@ -173,13 +221,56 @@ void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numS
 
         // avspilling fra loopen med lineær interpolasjon (readPos normaliseres —
         // REVERSE gir negativ pos)
-        double rp = std::fmod (readPos, (double) len);
-        if (rp < 0.0)
-            rp += (double) len;
+        double rp;
+        if (! tapeLive)
+        {
+            rp = std::fmod (readPos, (double) len);
+            if (rp < 0.0)
+                rp += (double) len;
+        }
+        else
+        {
+            // loop-region [s0sm, s1sm) med slewede grenser. readPos holdes nå alltid
+            // INNENFOR regionen (wrap nederst i løkken), så rp = readPos er en
+            // kontinuerlig posisjon: når start/stopp dras, flyttes grensene UTEN at
+            // leseposisjonen sklir over båndet — ingen scrub-lyd, ingen knepp.
+            const double base = spanLen;
+            const double s0t = startFrac_.load() * base;
+            const double s1t = stopFrac_.load() * base;
+            s0sm_ += (s0t - s0sm_) * 0.001; // ~23 ms slew ved 44.1k
+            s1sm_ += (s1t - s1sm_) * 0.001;
+            if (s1sm_ - s0sm_ < 1.0)
+                s1sm_ = s0sm_ + 1.0;
+            const double region = s1sm_ - s0sm_;
+            rp = readPos;
+            // detekter loop-wrap (naturlig passering ELLER grense flyttet forbi rp) -> crossfade
+            if (std::fabs (rp - rpPrev_) > region * 0.5)
+            {
+                xf_ = xfLen_;
+                rpCont_ = rp + (adv >= 0.0 ? region : -region); // pos uten wrap
+            }
+            rpPrev_ = rp;
+        }
         const int ri = (int) rp;
         const int ri1 = (ri + 1) % len;
         const double frac = rp - (double) ri;
         double y = loop[(size_t) ri] * (1.0 - frac) + loop[(size_t) ri1] * frac;
+
+        if (xf_ > 0) // også under overdub-REC (monitor)
+        {
+            // crossfade (~6 ms) mellom "videre uten wrap" og loop-start — fjerner knepp i loop-punktet
+            double pc = std::fmod (rpCont_, (double) len);
+            if (pc < 0.0)
+                pc += (double) len;
+            const int ci = (int) pc;
+            const int ci1 = (ci + 1) % len;
+            const double cf = pc - (double) ci;
+            const double yc = loop[(size_t) ci] * (1.0 - cf) + loop[(size_t) ci1] * cf;
+            const double t = (double) xf_ / (double) xfLen_;
+            y = t * yc + (1.0 - t) * y;
+            rpCont_ += adv;
+            --xf_;
+        }
 
         // slitt bånd: metning + støy + dropouts
         if (worn > 0.0 && ! rec)
@@ -190,35 +281,73 @@ void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numS
                 y *= 0.1; // dropout
         }
 
-        // spiser båndet: hard dropout mens burst varer
-        if (! rec && eatLeft > 0)
-            y *= 0.03;
+        // spiser båndet: dropout med myk rampe (eatGain_) mens burst varer
+        if (! rec)
+            y *= (float) eatGain_;
 
-        buf.setSample (0, idx, rec ? in : (float) y);
+        // ved overdub (REC på eksisterende bånd) monitoreres båndet sammen med input
+        const float add = (rec && tapeLive) ? (float) y : 0.0f;
+        buf.setSample (0, idx, rec ? in + add : (float) y);
         for (int c = 1; c < buf.getNumChannels(); ++c)
-            buf.setSample (c, idx, rec ? buf.getSample (c, idx) : (float) y);
+            buf.setSample (c, idx, rec ? buf.getSample (c, idx) + add : (float) y);
         peak = jmax (peak, std::fabs (buf.getSample (0, idx)));
 
         writePos += adv;
         if (writePos >= len) writePos -= len;
         else if (writePos < 0.0) writePos += len;
         readPos += adv;
-        if (rec)
+        if (! tapeLive)
         {
             if (readPos >= len) readPos -= len;
             else if (readPos < 0.0) readPos += len;
         }
         else
         {
-            // avspilling looper kun siste opptak (spanLen), ikke hele båndet
-            const double span = spanLen > 0.0 ? spanLen : (double) len;
-            readPos = std::fmod (readPos, span);
-            if (readPos < 0.0)
-                readPos += span;
+            // hold readPos innenfor loop-regionen — wrap skjer HER, så rp over alltid er
+            // kontinuerlig (ingen scrub når start/stopp endres mens båndet spiller)
+            const double region = s1sm_ - s0sm_;
+            if (region > 0.0)
+            {
+                while (readPos >= s1sm_) readPos -= region;
+                while (readPos < s0sm_)  readPos += region;
+            }
         }
     }
 
     outPeakDb.store (peak > 0.0f ? 20.0f * std::log10 (peak) : -200.0f);
+}
+
+bool TapeDeck::getWaveform (float* dst, int numPoints, double& playhead)
+{
+    if (! lock.tryEnter()) // audio-tråden holder låsen under process() — ikke blokker GUI
+        return false;
+    const bool ok = tape_.load() && ! loop.empty() && numPoints > 0;
+    if (ok)
+    {
+        const int len = (int) loop.size();
+        // det som faktisk looper; under REC vis kun det som er skrevet så langt (ikke gammelt bånd)
+        const double base = spanLen > 0.0 ? spanLen
+                          : (recording_.load() && ! overdub_ ? juce::jmax (writePos, 1.0) : (double) len);
+        // tegn hele spanet; GUI tegner start/stopp-markører fra loopStartFrac/loopStopFrac.
+        // playhead posisjoneres INNI [s0, s1) — transport-linjen går kun mellom start og stopp
+        const double s0 = startFrac_.load() * base;
+        double s1 = stopFrac_.load() * base;
+        if (s1 - s0 < 1.0)
+            s1 = s0 + 1.0;
+        double rp = std::fmod (readPos - s0, s1 - s0);
+        if (rp < 0.0) rp += (s1 - s0);
+        playhead = base > 1e-9 ? (s0 + rp) / base : 0.0;
+        for (int i = 0; i < numPoints; ++i)
+        {
+            const double pos = base * (double) i / (double) numPoints;
+            const int ri = ((int) pos) % len;
+            const int ri1 = (ri + 1) % len;
+            const double frac = pos - std::floor (pos);
+            dst[i] = (float) (loop[(size_t) ri] * (1.0 - frac) + loop[(size_t) ri1] * frac);
+        }
+    }
+    lock.exit();
+    return ok;
 }
 
 } // namespace tr

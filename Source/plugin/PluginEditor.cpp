@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 #include "../app/SovietTheme.h"
 #include <cmath>
+#include <functional>
 
 namespace tr {
 
@@ -58,24 +59,45 @@ public:
             addAndMakeVisible (lbl);
         }
         slider.setTooltip (id);
+        slider.onValueChange = [this] { updateVal(); };
+    }
+
+    // Vis verdi under knottens navn (f.eks. "-24.0 dB", "4.0:1", "100%")
+    void setValueDisplay (std::function<juce::String (double)> f)
+    {
+        fmtVal = std::move (f);
+        showVal = true;
+        valL.setJustificationType (juce::Justification::centred);
+        valL.setColour (juce::Label::textColourId, theme::textDim);
+        valL.setFont (monoFont (7.5f));
+        addAndMakeVisible (valL);
+        resized();
+        updateVal();
     }
 
     void resized() override
     {
         auto r = getLocalBounds();
+        if (showVal)
+            valL.setBounds (r.removeFromBottom (9));
         if (lbl.getText().isNotEmpty())
-        {
             lbl.setBounds (r.removeFromBottom (11));
-            slider.setBounds (r.reduced (1));
-        }
-        else
-            slider.setBounds (r);
+        slider.setBounds (r.reduced (1));
     }
 
     juce::Slider slider;
 
 private:
+    void updateVal()
+    {
+        if (showVal && fmtVal)
+            valL.setText (fmtVal (slider.getValue()), juce::dontSendNotification);
+    }
+
     juce::Label lbl;
+    juce::Label valL;
+    bool showVal = false;
+    std::function<juce::String (double)> fmtVal;
     std::unique_ptr<juce::SliderParameterAttachment> attachment;
 };
 
@@ -204,12 +226,142 @@ private:
 };
 
 //==============================================================================
+// FaderSlider — vertikal fader med finjustering:
+//  - vanlig drag: 1:1 piksler (hele range over fader-høyden)
+//  - Shift under drag: 0.25x, Ctrl/Cmd under drag: 0.1x — modifikator-state leses
+//    per mouse-move, så den kan trykkes/slippes mens draget pågår
+//  - dobbeltklikk: reset til defaultverdi
+//  - mouse wheel beholdes (ikke overridet)
+//==============================================================================
+class FaderSlider : public juce::Slider
+{
+public:
+    explicit FaderSlider (juce::Slider::SliderStyle s = juce::Slider::LinearVertical)
+        : juce::Slider (s, juce::Slider::NoTextBox), horizontal (s == juce::Slider::LinearHorizontal) {}
+
+    void setDefaultValue (double d) noexcept { defaultValue = d; }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        dragStartX = (double) e.getPosition().getX();
+        dragStartY = (double) e.getPosition().getY();
+        dragStartValue = getValue();
+        juce::Slider::mouseDown (e);
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        float speed = 1.0f;
+        if (e.mods.isShiftDown()) speed = 0.25f;
+        if (e.mods.isCtrlDown() || e.mods.isCommandDown()) speed = 0.1f;
+        const double range = getMaximum() - getMinimum();
+        const double perPixel = range / (double) juce::jmax (1, horizontal ? getWidth() : getHeight());
+        // vertikal: opp = mer; horisontal: høyre = mer
+        const double delta = horizontal ? ((double) e.getPosition().getX() - dragStartX)
+                                        : (dragStartY - (double) e.getPosition().getY());
+        const double v = dragStartValue + delta * perPixel * (double) speed;
+        setValue (juce::jlimit (getMinimum(), getMaximum(), v), juce::sendNotificationSync);
+    }
+
+    void mouseDoubleClick (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu())
+            juce::Slider::mouseDoubleClick (e);
+        else
+            setValue (defaultValue, juce::sendNotificationSync); // dobbeltklikk = reset
+    }
+
+private:
+    bool horizontal;
+    double dragStartX = 0.0, dragStartY = 0.0, dragStartValue = 0.0, defaultValue = 0.0;
+};
+
+//==============================================================================
+// DeckFader — vertikal fader med label over (9 px) og aktiv verdi under (9 px).
+// Verdi-format per parameter: OUT i dB, tape-fx (0..1) med 2 desimaler.
+//==============================================================================
+class DeckFader : public juce::Component
+{
+public:
+    DeckFader (juce::AudioProcessorValueTreeState& apvts, const juce::String& id, const juce::String& label,
+               bool horiz = false)
+        : pid (id), horizontal (horiz), slider (horiz ? juce::Slider::LinearHorizontal
+                                                      : juce::Slider::LinearVertical)
+    {
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id)))
+        {
+            slider.setDefaultValue (p->getDefaultValue());
+            attachment = std::make_unique<juce::SliderParameterAttachment> (*p, slider);
+        }
+        slider.setTooltip (id);
+        slider.onValueChange = [this] { updateValue(); };
+        addAndMakeVisible (slider);
+
+        topL.setText (label, juce::dontSendNotification);
+        topL.setJustificationType (juce::Justification::centred);
+        topL.setColour (juce::Label::textColourId, theme::text);
+        topL.setFont (monoFont (9.0f, true));
+        addAndMakeVisible (topL);
+
+        botL.setJustificationType (juce::Justification::centred);
+        botL.setColour (juce::Label::textColourId, theme::textDim);
+        botL.setFont (monoFont (9.0f));
+        addAndMakeVisible (botL);
+
+        updateValue();
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        topL.setBounds (r.removeFromTop (12));
+        botL.setBounds (r.removeFromBottom (12));
+        if (horizontal)
+        {
+            const int sh = juce::jmin (26, r.getHeight());
+            slider.setBounds (r.getX(), r.getCentreY() - sh / 2, r.getWidth(), sh);
+        }
+        else
+        {
+            const int sw = juce::jmin (24, r.getWidth()); // 24 px spor -> cap (18 px) får ~3 px luft hver side
+            slider.setBounds (r.getCentreX() - sw / 2, r.getY(), sw, r.getHeight());
+        }
+    }
+
+    void updateValue()
+    {
+        const double v = slider.getValue();
+        juce::String t;
+        if (pid.endsWith ("outfader"))
+            t = v <= 0.001 ? juce::String ("-inf")
+                            : juce::String (juce::Decibels::gainToDecibels ((float) v), 1) + " dB";
+        else
+            t = juce::String (v, 2);
+        if (botL.getText() != t)
+            botL.setText (t, juce::dontSendNotification);
+    }
+
+    FaderSlider slider;
+
+private:
+    juce::String pid;
+    bool horizontal;
+    juce::Label topL { {}, "" };
+    juce::Label botL { {}, "" };
+    std::unique_ptr<juce::SliderParameterAttachment> attachment;
+};
+
+//==============================================================================
 // DeckStrip — ett tape deck, samme layout som DeckView i DAW-en.
 //==============================================================================
 class TapeDeckVstEditor::DeckStrip : public juce::Component
 {
 public:
-    static constexpr int topH = 26, reelH = 100, lcdH = 22, ioH = 14, neveH = 78, ctrlH = 112;
+    // Komprimert slik at hele editor (2x2 decks + mikser) får plass på laptop-skjermer (~728 px total).
+    // Rekkefølge: kontrollrad (knapper+PITCH+START/STOP) over preamp-rad, fadere nederst.
+    static constexpr int topH = 22, reelH = 58, lcdH = 15, ioH = 10, neveH = 46;
+    static constexpr int btnRowH = 40, gapH = 10, fadRowH = 72;
+    static constexpr int ctrlH = btnRowH + gapH + neveH + fadRowH;
     static constexpr int totalH = topH + reelH + lcdH + ioH + neveH + ctrlH + 12; // + reduced(6) x2
 
     DeckStrip (TapeDeckVstEditor& ed, TapeDeckVstAudioProcessor& p, int deckIndex)
@@ -217,19 +369,24 @@ public:
     {
         const auto pf = TapeDeckVstAudioProcessor::deckPrefix (idx);
 
-        auto& recB = static_cast<SymbolButton&> (editor.addSymbol (*this, SymbolButton::Sym::Rec, "REC", pf + "rec", "REC - record the input source from the matrix"));
+        auto& recB = static_cast<SymbolButton&> (editor.addSymbol (*this, SymbolButton::Sym::Rec, "REC", pf + "rec",
+            "REC - record from matrix input. Press REC again to OVERDUB: the loop starts playing immediately while you record over it"));
         recB.setClickingTogglesState (true);
+        editor.addToggle (*this, pf + "play", "PLAY", theme::amberHot)
+              .setTooltip ("PLAY - tape running (av = STOP: båndet står stille, lydløst)");
         auto& viskB = static_cast<SymbolButton&> (editor.addSymbol (*this, SymbolButton::Sym::Erase, "ERASE", "", "Erase tape (clear the loop)"));
         viskB.onClick = [this] { proc.eraseDeck (idx); };
         auto& liveB = static_cast<SymbolButton&> (editor.addSymbol (*this, SymbolButton::Sym::Live, "LIVE", pf + "live", "LIVE LOOP - tape length follows the host loop; REC = overdub"));
         liveB.setClickingTogglesState (true);
 
-        editor.addToggle (*this, pf + "rev",  "REV",  theme::amber);
-        auto& midiB = editor.addToggle (*this, pf + "midi", "MIDI", theme::amberHot);
-        midiB.setTooltip ("MIDI pitch mode - speed = 2^((note-root)/12), root = C1");
+        editor.addToggle (*this, pf + "rev",  "REV",  theme::amber)
+              .setTooltip ("REV - play the tape backwards");
+        // NB: MIDI-pitch-knapp (pf+"midi") og ROOT-knott er fjernet fra GUI, men
+        // paramene ligger fortsatt i koden (se PluginProcessor) — fikses senere.
 
         // båndlengde øverst høyre (liten rotary)
-        editor.addRotary (*this, pf + "loop", "TAPE s");
+        editor.addRotary (*this, pf + "loop", "TAPE s")
+              .setTooltip (pf + "loop - tape length (s); LIVE follows the host loop");
 
         // pitch/hastighet — stor rotary med DAW-ens vinkel (1.00x rett opp)
         auto& speedS = editor.addRotary (*this, pf + "speed", "PITCH");
@@ -237,38 +394,64 @@ public:
         rp.startAngleRadians = juce::MathConstants<float>::pi * 1.2f;
         rp.endAngleRadians   = juce::MathConstants<float>::pi * 2.7f;
         speedS.setRotaryParameters (rp);
+        speedS.setTooltip (pf + "speed - PITCH/varispeed: 1.00x = normal tape speed");
+        // PAN bor i MIXER-stripen nederst (én kontroll per parameter)
 
-        // fem fadere: flutter / slitt / spiser / sat / OUT (+ etiketter, én gang)
-        editor.addFader (*this, pf + "flutter");
-        editor.addFader (*this, pf + "worn");
-        editor.addFader (*this, pf + "eat");
-        editor.addFader (*this, pf + "sat");
-        editor.addFader (*this, pf + "outfader");
-        const char* faderLbl[5] = { "FLUT", "WORN", "EAT", "SAT", "OUT" };
+        // START/STOP som knotter etter PITCH (loop-punkter, 0..1 av loopen).
+        // De kan IKKE krysse hverandre (REV håndterer revers): hver knott nekter å gå
+        // forbi den andre — DSP har tilsvarende clamp som sikkerhet ved host-automatisering.
+        auto& startS = editor.addRotary (*this, pf + "lstart", "START");
+        auto& stopS  = editor.addRotary (*this, pf + "lstop", "STOP");
+        startS.setTooltip (pf + "lstart - loop START point (0..1 of the loop)");
+        stopS.setTooltip (pf + "lstop - loop STOP point (0..1 of the loop)");
+        juce::Slider* ps = &startS;
+        juce::Slider* pe = &stopS;
+        startS.onValueChange = [ps, pe] {
+            const double v = juce::jmin (pe->getValue() - 0.01, ps->getValue());
+            if (v != ps->getValue())
+                ps->setValue (v, juce::sendNotificationSync); // start kan ikke forbi stopp
+        };
+        stopS.onValueChange = [ps, pe] {
+            const double v = juce::jmax (ps->getValue() + 0.01, pe->getValue());
+            if (v != pe->getValue())
+                pe->setValue (v, juce::sendNotificationSync); // stopp kan ikke forbi start
+        };
+
+        // fem vertikale fadere: flutter / slitt / spiser / sat / OUT
+        // (DeckFader = label over + verdi under + finjustering/dobbeltklikk-reset)
+        const char* faderIds[5]  = { "flutter", "worn", "eat", "sat", "outfader" };
+        const char* faderLbl[5]  = { "FLUT", "WORN", "EAT", "SAT", "OUT" };
+        const char* faderTip[5]  = { "Flutter (wow/flutter) 0..1 - drag, Shift=fin, Ctrl/Cmd=finere, dobbeltklikk=reset",
+                                     "Worn tape (noise, soft saturation, dropouts) 0..1 - Shift=fin, Ctrl/Cmd=finere, dobbeltklikk=reset",
+                                     "Tape eat (dropouts + pitch glitches) 0..1 - Shift=fin, Ctrl/Cmd=finere, dobbeltklikk=reset",
+                                     "Tape saturation at REC 0..1 - Shift=fin, Ctrl/Cmd=finere, dobbeltklikk=reset",
+                                     "OUT = deck output gain (post-preamp, PRE-matrix) in dB - also sets level sent to OTHER decks | Shift=fin, Ctrl/Cmd=finer, dbl-click=reset" };
         for (int q = 0; q < 5; ++q)
         {
-            auto l = std::make_unique<juce::Label> (juce::String(), faderLbl[q]);
-            l->setJustificationType (juce::Justification::centred);
-            l->setColour (juce::Label::textColourId, theme::text);
-            l->setFont (monoFont (8.5f, true));
-            addAndMakeVisible (*l);
-            faderLabels.push_back (std::move (l));
+            auto f = std::make_unique<DeckFader> (*proc.apvts, pf + faderIds[q], faderLbl[q]);
+            f->slider.setTooltip (faderTip[q]);
+            deckFaders.push_back (f.get());
+            addAndMakeVisible (*f);
+            ownedDeckFaders.push_back (std::move (f));
         }
 
-        // Neve-rad: UT DRIVE LO MID HI + ROOT
-        editor.addRotary (*this, pf + "outg",   "NEVE");
-        editor.addRotary (*this, pf + "drive",  "DRIVE");
-        editor.addRotary (*this, pf + "lowg",   "LO");
-        editor.addRotary (*this, pf + "midg",   "MID");
-        editor.addRotary (*this, pf + "hig",    "HI");
-        editor.addRotary (*this, pf + "root",   "ROOT");
+        // Preamp-rad (Neve 1073/1081): GAIN(NEVE) DRIVE LO MID HI + tooltips
+        editor.addRotary (*this, pf + "outg",   "NEVE").setTooltip ("Preamp (Neve 1073/1081) output gain (dB)");
+        editor.addRotary (*this, pf + "drive",  "DRIVE").setTooltip ("Preamp trafo-drive 0..1 (distortion)");
+        editor.addRotary (*this, pf + "lowg",   "LO").setTooltip ("Preamp low EQ gain (dB)");
+        editor.addRotary (*this, pf + "midg",   "MID").setTooltip ("Preamp mid EQ gain (dB)");
+        editor.addRotary (*this, pf + "hig",    "HI").setTooltip ("Preamp high EQ gain (dB)");
+        // ROOT-knott (MIDI root) fjernet fra GUI — param d{i}_root ligger i koden
     }
 
     void tick() // kalles fra editor-timer
     {
-        const auto& d = proc.decks[(size_t) idx];
+        auto& d = proc.decks[(size_t) idx];
         if (d.isRecording() || d.hasTape())
             reelAngle += d.speed() * 0.12;
+        double ph = 0.0;
+        waveOk = d.getWaveform (wave, 256, ph); // read-only bølgeform av loopen
+        wavePh = ph;
         repaint();
     }
 
@@ -334,7 +517,8 @@ public:
             g.fillRect (mr);
             g.setColour (line);
             g.drawRect (mr, 1.0f);
-            const double norm = juce::jlimit (0.0, 1.0, (d.outPeakDb.load() + 60.0) / 63.0);
+            const double norm = juce::jlimit (0.0, 1.0, (juce::jmax (proc.deckPeakDbL[(size_t) idx].load(),
+                                                                      proc.deckPeakDbR[(size_t) idx].load()) + 60.0) / 63.0);
             const int lit = (int) (norm * 10);
             for (int i = 0; i < 10; ++i)
             {
@@ -346,9 +530,10 @@ public:
             }
         }
 
-        // LCD-pitchboks under spolehjulene
+        // LCD/display under spolehjulene: pitch-tekst, og når bånd finnes også
+        // read-only bølgeform av loopen + playhead (hvit strek)
         {
-            auto pr = juce::Rectangle<int> ((int) r.getCentreX() - 66, topH + reelH - 2, 132, lcdH);
+            auto pr = juce::Rectangle<int> (r.getX() + 8, topH + reelH - 2, r.getWidth() - 16, lcdH);
             g.setColour (bgDeep);
             g.fillRect (pr);
             const bool midi = proc.paramBool (pf + "midi");
@@ -359,8 +544,6 @@ public:
             const bool detuned = std::abs (st) > 0.05;
             g.setColour (detuned || midi ? amberHot : line);
             g.drawRect (pr.toFloat(), 1.5f);
-            g.setFont (monoFont (12.0f, true));
-            g.setColour (detuned || midi ? amberHot : text);
             juce::String txt;
             if (midi && note >= 0)
             {
@@ -369,7 +552,49 @@ public:
             }
             else
                 txt = juce::String (sp, 2) + "x  " + (st >= 0 ? "+" : "") + juce::String (st, 1) + " st";
-            g.drawText (txt, pr, juce::Justification::centred);
+
+            if (waveOk)
+            {
+                // bølgeform av loopen (mono bånd)
+                constexpr int n = 256;
+                const float cy = pr.getCentreY();
+                const float amp = (pr.getHeight() - 4.0f) * 0.5f;
+                juce::Path p;
+                for (int i = 0; i < n; ++i)
+                {
+                    const float x = pr.getX() + 3.0f + (pr.getWidth() - 6.0f) * (float) i / (float) (n - 1);
+                    const float y = cy - juce::jlimit (-1.0f, 1.0f, wave[(size_t) i]) * amp;
+                    if (i == 0) p.startNewSubPath (x, y);
+                    else        p.lineTo (x, y);
+                }
+                g.setColour (theme::amber.withAlpha (0.85f));
+                g.strokePath (p, juce::PathStrokeType (1.0f));
+                // playhead
+                const float px = pr.getX() + 3.0f + (pr.getWidth() - 6.0f) * (float) wavePh;
+                g.setColour (juce::Colours::white.withAlpha (0.8f));
+                g.drawLine (px, (float) pr.getY() + 1.0f, px, (float) pr.getBottom() - 1.0f, 1.2f);
+                // start/stopp-markører på bølgeformen: grønn = START, rød = STOP
+                const float f0 = (float) proc.param (pf + "lstart");
+                const float f1 = (float) proc.param (pf + "lstop");
+                auto mx = [&] (float f) { return pr.getX() + 3.0f + (pr.getWidth() - 6.0f) * f; };
+                g.setColour (juce::Colour (0xff6fbf5a));
+                g.drawLine (mx (f0), (float) pr.getY() + 1.0f, mx (f0), (float) pr.getBottom() - 1.0f, 1.5f);
+                g.setColour (juce::Colour (0xffff3b30));
+                g.drawLine (mx (f1), (float) pr.getY() + 1.0f, mx (f1), (float) pr.getBottom() - 1.0f, 1.5f);
+                // pitch-tekst på høyre side, over bølgeformen
+                const auto tr = juce::Rectangle<int> (pr.getRight() - 76, pr.getY(), 74, pr.getHeight());
+                g.setColour (bgDeep);
+                g.fillRect (tr);
+                g.setFont (monoFont (8.0f, true));
+                g.setColour (detuned || midi ? amberHot : theme::text);
+                g.drawText (txt, tr, juce::Justification::centred);
+            }
+            else
+            {
+                g.setFont (monoFont (12.0f, true));
+                g.setColour (detuned || midi ? amberHot : text);
+                g.drawText (txt, pr, juce::Justification::centred);
+            }
         }
 
         // ruting-sammendrag fra matrisen: INN -> UT
@@ -393,11 +618,11 @@ public:
                        juce::Justification::centredLeft);
         }
 
-        // Neve-seksjon-tittel
-        g.setFont (monoFont (8.0f, true));
+        // tittel på preamp-raden — i tomrommet mellom kontroll-rad og preamp-rad
+        const int gapY = topH + reelH + lcdH + ioH + 6 + btnRowH; // +6 = reduced(6) i resized
+        g.setFont (monoFont (7.5f, true));
         g.setColour (textDim);
-        g.drawText ("NEVE 1073/1081", r.getX() + 8, topH + reelH + lcdH + ioH + 2,
-                    r.getWidth() - 16, 10, juce::Justification::centredLeft);
+        g.drawText ("PREAMP 1073/1081", r.getX() + 8, gapY, 120, gapH, juce::Justification::centredLeft);
     }
 
     void resized() override
@@ -408,63 +633,56 @@ public:
         // båndlengde-knott øverst høyre
         for (auto& c : getChildren())
             if (auto* k = dynamic_cast<Knob*> (c))
-                if (k->slider.getTooltip() == TapeDeckVstAudioProcessor::deckPrefix (idx) + "loop")
+                if (k->slider.getTooltip().startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + "loop"))
                     k->setBounds (top.removeFromRight (52).reduced (0, 2));
 
         r.removeFromTop (reelH + lcdH + ioH); // spolehjul/LCD/INN-UT tegnes i paint
 
-        // Neve-rad
+        // rad 1: kontroll — knapper (REC ERASE LIVE REV) + PITCH + START/STOP-knotter
+        auto btnRow = r.removeFromTop (btnRowH);
+        r.removeFromTop (gapH); // tom rad (PREAMP-tittel tegnes i paint)
+        const int bw = 30, sw = 56;
+        const int bh = juce::jmin (42, btnRow.getHeight() - 4);
+        const int by = btnRow.getY() + (btnRow.getHeight() - bh) / 2;
+        int btnX = btnRow.getX();
+        for (auto& c : getChildren())
+            if (auto* b = dynamic_cast<juce::Button*> (c))
+            {
+                b->setBounds (btnX, by, bw, bh);
+                btnX += bw + 3;
+            }
+        const int lx = btnX + sw + 4;
+        const char* ctlIds[3] = { "speed", "lstart", "lstop" };
+        for (int q = 0; q < 3; ++q)
+            for (auto& c : getChildren())
+                if (auto* k = dynamic_cast<Knob*> (c))
+                    if (k->slider.getTooltip().startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + ctlIds[q]))
+                        k->setBounds (q == 0 ? btnX : lx + (q - 1) * 52, btnRow.getY(), q == 0 ? sw : 52, btnRow.getHeight());
+
+        // rad 2: preamp (5 knobs — ROOT er ute av GUI)
         auto neve = r.removeFromTop (neveH);
         int n = 0;
-        constexpr int neveCount = 6;
+        constexpr int neveCount = 5;
         const int nw = neve.getWidth() / neveCount;
         for (auto& c : getChildren())
             if (auto* k = dynamic_cast<Knob*> (c))
             {
                 const auto id = k->slider.getTooltip();
-                if (id == TapeDeckVstAudioProcessor::deckPrefix (idx) + "loop"
-                    || id == TapeDeckVstAudioProcessor::deckPrefix (idx) + "speed")
-                    continue; // båndlengde i topp-raden, pitch i kontroll-raden
+                if (id.startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + "loop")
+                    || id.startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + "speed")
+                    || id.startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + "lstart")
+                    || id.startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + "lstop"))
+                    continue; // båndlengde i topp-raden, pitch/start/stop i kontroll-raden
                 k->setBounds (neve.getX() + (n % neveCount) * nw, neve.getY(), nw, neve.getHeight());
                 ++n;
             }
 
-        // kontroll-rad nederst
-        auto ctrl = r.removeFromBottom (ctrlH);
-        auto lblRow = ctrl.removeFromBottom (12);
-        const int bw = 30, sw = 62;
-        int btnX = ctrl.getX();
-        // knapper: REC VISK LIVE REV MIDI
-        for (auto& c : getChildren())
-        {
-            if (auto* b = dynamic_cast<juce::Button*> (c))
-            {
-                b->setBounds (btnX, ctrl.getY(), bw, ctrl.getHeight());
-                btnX += bw + 3;
-            }
-        }
-        // pitch-knott etter knappene
-        for (auto& c : getChildren())
-            if (auto* k = dynamic_cast<Knob*> (c))
-                if (k->slider.getTooltip() == TapeDeckVstAudioProcessor::deckPrefix (idx) + "speed")
-                    k->setBounds (btnX, ctrl.getY() - 2, sw, ctrl.getHeight() + 2);
-        int fx = btnX + sw + 4;
-        const int fw = (ctrl.getRight() - fx) / 5;
-        const char* faderIds[5] = { "flutter", "worn", "eat", "sat", "outfader" };
-        int fi = 0;
-        for (auto& c : getChildren())
-            if (auto* s = dynamic_cast<juce::Slider*> (c))
-            {
-                const auto id = s->getTooltip();
-                for (int q = 0; q < 5; ++q)
-                    if (id == TapeDeckVstAudioProcessor::deckPrefix (idx) + faderIds[q])
-                    {
-                        s->setBounds (fx + fi * fw, ctrl.getY(), fw - 2, ctrl.getHeight());
-                        if (fi < (int) faderLabels.size())
-                            faderLabels[(size_t) fi]->setBounds (fx + fi * fw, lblRow.getY(), fw - 2, lblRow.getHeight());
-                        ++fi;
-                    }
-            }
+        // rad 3: fem vertikale fadere nederst, hver i eget spor (label over + verdi under i DeckFader)
+        auto fadRow = r;
+        constexpr int nF = 5;
+        const int fw = fadRow.getWidth() / nF; // ~66 px per fader -> mye mer enn 8 px mellomrom
+        for (int q = 0; q < nF && q < (int) deckFaders.size(); ++q)
+            deckFaders[(size_t) q]->setBounds (fadRow.getX() + q * fw, fadRow.getY(), fw, fadRow.getHeight());
     }
 
 private:
@@ -472,7 +690,11 @@ private:
     TapeDeckVstAudioProcessor& proc;
     int idx;
     double reelAngle = 0.0;
-    std::vector<std::unique_ptr<juce::Label>> faderLabels;
+    float wave[256] {};   // ned-samplet bølgeform av loopen (GUI)
+    bool waveOk = false;
+    double wavePh = 0.0;    // playhead 0..1
+    std::vector<DeckFader*> deckFaders;
+    std::vector<std::unique_ptr<DeckFader>> ownedDeckFaders;
 };
 
 //==============================================================================
@@ -497,7 +719,7 @@ public:
             }
     }
 
-    static constexpr int labelW = 40, headerH = 46, cell = 52;
+    static constexpr int labelW = 36, headerH = 40, cell = 44;
 
     void paint (juce::Graphics& g) override
     {
@@ -566,13 +788,51 @@ private:
 };
 
 //==============================================================================
-// MeterPanel — master OUT-nivåmåler (LED-segmenter, som på decket) + GR-måler
-// for kompressor/limiter. ligger i venstre kolonne under POLY.
+// MeterPanel — master-målere i venstre kolonne:
+//  - OUT: to LED-målere (L/R, etter limiter) med peak-hold-strek + numerisk dB
+//  - GR: to smale målere — C = kompressor, L = limiter (0..-24 dB GR)
+//  - Goniometer (X/Y stereofelt) + korrelasjonsverdi — nyttig ved eksperimentell
+//    lyddesign (mono/ut-av-fase synlig med en gang)
+//  - CLIP: latch-LED ved >= 0 dBFS post-limiter (klikk panelet for å resette)
 //==============================================================================
 class TapeDeckVstEditor::MeterPanel : public juce::Component
 {
 public:
     explicit MeterPanel (TapeDeckVstAudioProcessor& p) : proc (p) {}
+
+    void latchClip() { clipLatch = true; }
+
+    void mouseDown (const juce::MouseEvent&) override
+    {
+        clipLatch = false;
+        repaint();
+    }
+
+    // kalles fra editor-timer: hent L/R-ringbuffer fra prosessoren + beregn korrelasjon
+    void updateScope()
+    {
+        float l[512], r[512];
+        int w = 0;
+        if (proc.copyScope (l, r, w))
+        {
+            std::copy (l, l + 512, scL.begin());
+            std::copy (r, r + 512, scR.begin());
+            scW = w;
+            double sxy = 0.0, sxx = 0.0, syy = 0.0;
+            for (int i = 0; i < 512; ++i)
+            {
+                sxy += (double) scL[(size_t) i] * scR[(size_t) i];
+                sxx += (double) scL[(size_t) i] * scL[(size_t) i];
+                syy += (double) scR[(size_t) i] * scR[(size_t) i];
+            }
+            corr = (sxx > 1e-9 && syy > 1e-9) ? sxy / std::sqrt (sxx * syy) : 0.0;
+            // auto-zoom for goniometeret: sakte decay, så små signaler også får utslag
+            float m = 1e-3f;
+            for (int i = 0; i < 512; ++i)
+                m = juce::jmax (m, juce::jmax (std::abs (scL[(size_t) i]), std::abs (scR[(size_t) i])));
+            scopeScale = juce::jmax (m, scopeScale * 0.99f);
+        }
+    }
 
     void paint (juce::Graphics& g) override
     {
@@ -583,34 +843,112 @@ public:
         g.setColour (line);
         g.drawRect (r, 1);
 
-        g.setFont (monoFont (8.0f, true));
-        g.setColour (amber);
-        g.drawText ("OUT", 8, 3, 40, 10, juce::Justification::centredLeft);
-        g.setColour (textDim);
-        g.drawText ("GR", 52, 3, 30, 10, juce::Justification::centredLeft);
+        const float dbL = proc.masterPeakDbL.load();
+        const float dbR = proc.masterPeakDbR.load();
+        const float db = juce::jmax (dbL, dbR);
 
-        const int top = 16, bot = r.getHeight() - 6;
+        // peak-hold med tregt decay (~15 dB/s ved 30 Hz repaint)
+        holdDb = juce::jmax (db, holdDb - 0.5f);
+        if (db <= -199.0f)
+            holdDb = -200.0f;
+
+        const int top = 16, bot = r.getHeight() - 16;
         const int h = bot - top;
 
-        // OUT-meter: 12 segmenter, -60..0 dBFS
-        drawMeter (g, juce::Rectangle<int> (10, top, 22, h), proc.masterPeakDb.load(), -60.0f, 0.0f, 12);
-        // GR-meter: 8 segmenter, 0..-24 dB (comp + lim)
-        const float gr = juce::jlimit (0.0f, 24.0f, proc.compGrDb.load() + proc.limGrDb.load());
-        drawMeter (g, juce::Rectangle<int> (52, top, 14, h), -gr, -24.0f, 0.0f, 8);
-
-        // dB-skala ved OUT-meter
-        g.setFont (monoFont (7.0f));
+        // header: OUT | GR | numerisk peak | CLIP-latch
+        g.setFont (monoFont (8.0f, true));
+        g.setColour (amber);
+        g.drawText ("OUT", 8, 3, 24, 10, juce::Justification::centredLeft);
         g.setColour (textDim);
+        g.drawText ("GR", 84, 3, 24, 10, juce::Justification::centredLeft);
+        g.setFont (monoFont (9.0f, true));
+        g.setColour (db >= -5.0f ? juce::Colour (0xffff3b30) : (db >= -15.0f ? amberHot : text));
+        g.drawText (juce::String (db, 1) + " dB", 112, 3, 70, 10, juce::Justification::centredLeft);
+        const bool clip = clipLatch || proc.masterClip.load();
+        g.setFont (monoFont (8.0f, true));
+        g.setColour (clip ? juce::Colour (0xffff3b30) : textDim);
+        g.drawText ("CLIP", r.getRight() - 46, 3, 28, 10, juce::Justification::centredRight);
+        if (clip)
+            g.setColour (juce::Colour (0xffff3b30));
+        else
+            g.setColour (line);
+        g.fillEllipse ((float) r.getRight() - 14.0f, 5.0f, 9.0f, 9.0f);
+        if (! clip)
+            g.drawEllipse ((float) r.getRight() - 14.0f, 5.0f, 9.0f, 9.0f, 1.0f);
+
+        // OUT L/R (12 segmenter, -60..0 dBFS)
+        drawMeter (g, juce::Rectangle<int> (10, top, 16, h), dbL, -60.0f, 0.0f, 12);
+        drawMeter (g, juce::Rectangle<int> (28, top, 16, h), dbR, -60.0f, 0.0f, 12);
+        // peak-hold-strek over L/R
+        if (holdDb > -199.0f)
+        {
+            const int hy = bot - (int) (juce::jlimit (0.0f, 1.0f, (holdDb + 60.0f) / 60.0f) * h);
+            g.setColour (juce::Colours::white.withAlpha (0.75f));
+            g.drawLine (9.0f, (float) hy, 45.0f, (float) hy, 1.5f);
+        }
+        g.setFont (monoFont (7.5f, true));
+        g.setColour (textDim);
+        g.drawText ("L", 10, bot + 3, 16, 9, juce::Justification::centred);
+        g.drawText ("R", 28, bot + 3, 16, 9, juce::Justification::centred);
+
+        // dB-skala ved OUT
+        g.setFont (monoFont (7.0f));
         for (int i = 0; i <= 4; ++i)
         {
-            const float db = -60.0f + i * 15.0f;
-            const int y = bot - (int) ((db + 60.0f) / 60.0f * h);
-            g.drawText (juce::String ((int) db), 36, y - 3, 26, 7, juce::Justification::centredLeft);
-            g.drawLine (34.0f, (float) y, 38.0f, (float) y, 1.0f);
+            const float sdb = -60.0f + i * 15.0f;
+            const int y = bot - (int) ((sdb + 60.0f) / 60.0f * h);
+            g.setColour (textDim);
+            g.drawText (juce::String ((int) sdb), 48, y - 3, 24, 7, juce::Justification::centredLeft);
+            g.drawLine (46.0f, (float) y, 50.0f, (float) y, 1.0f);
         }
+
+        // GR: C = kompressor, L = limiter — mengde gain-reduksjon 0..24 dB
+        // (0 dB GR = tom måler, mer GR = flere segmenter; grønt -> amber -> rødt)
+        drawMeter (g, juce::Rectangle<int> (84, top, 10, h),
+                   juce::jlimit (0.0f, 24.0f, proc.compGrDb.load()), 0.0f, 24.0f, 8);
+        drawMeter (g, juce::Rectangle<int> (98, top, 10, h),
+                   juce::jlimit (0.0f, 24.0f, proc.limGrDb.load()), 0.0f, 24.0f, 8);
+        g.setFont (monoFont (7.5f, true));
+        g.setColour (textDim);
+        g.drawText ("C", 84, bot + 3, 10, 9, juce::Justification::centred);
+        g.drawText ("L", 98, bot + 3, 10, 9, juce::Justification::centred);
+
+        // goniometer: X/Y-plott av stereofeltet (L horisontalt, R vertikalt) — størrelse tilpasset panelet
+        const int gonioX = 116;
+        const int gonioS = juce::jmax (20, juce::jmin (h, r.getWidth() - gonioX - 44));
+        const auto gr = juce::Rectangle<float> ((float) gonioX, (float) top, (float) gonioS, (float) gonioS);
+        g.setColour (bgDeep);
+        g.fillRect (gr);
+        g.setColour (line);
+        g.drawRect (gr, 1.0f);
+        g.setColour (line.withAlpha (0.5f));
+        g.drawLine (gr.getCentreX(), gr.getY(), gr.getCentreX(), gr.getBottom(), 0.5f);
+        g.drawLine (gr.getX(), gr.getCentreY(), gr.getRight(), gr.getCentreY(), 0.5f);
+        const float hx = gr.getWidth() * 0.45f / juce::jmax (scopeScale, 1e-3f);
+        const float hy = gr.getHeight() * 0.45f / juce::jmax (scopeScale, 1e-3f);
+        for (int k = 0; k < 512; ++k) // k=0 er eldst (mørk), nyest sterkest
+        {
+            const int idx = (scW + k) & 511;
+            const float a = 0.07f + 0.55f * (float) k / 512.0f;
+            g.setColour (theme::amberHot.withAlpha (a));
+            g.fillRect (gr.getCentreX() + scL[(size_t) idx] * hx - 0.75f,
+                        gr.getCentreY() - scR[(size_t) idx] * hy - 0.75f, 1.5f, 1.5f);
+        }
+
+        // korrelasjon L/R (-1..+1): +1 = mono/identisk, 0 = bred stereo, negativ = ute av fase
+        const int corrX = gonioX + gonioS + 6;
+        g.setFont (monoFont (8.0f, true));
+        g.setColour (textDim);
+        g.drawText ("CORR", corrX, top, 40, 9, juce::Justification::centredLeft);
+        g.setFont (monoFont (11.0f, true));
+        g.setColour (corr > 0.95f ? juce::Colour (0xff6fbf5a)
+                                  : corr < -0.5f ? juce::Colour (0xffff3b30) : amberHot);
+        g.drawText (juce::String (corr, 2), corrX, top + 10, r.getWidth() - corrX - 4, 14,
+                    juce::Justification::centredLeft);
     }
 
 private:
+    // Rød sone kun øverste segment (-5..0 dB) — rødt skal bety "nær full skala"
     static void drawMeter (juce::Graphics& g, juce::Rectangle<int> r, float db, float lo, float hi, int segs)
     {
         using namespace theme;
@@ -626,14 +964,237 @@ private:
             const auto seg = inner.withY (inner.getBottom() - (i + 1) * (inner.getHeight() / segs))
                                  .withHeight (inner.getHeight() / segs - 1);
             const float frac = (float) i / segs;
-            g.setColour (i < lit ? (frac > 0.83f ? juce::Colour (0xffff3b30)
-                                                 : frac > 0.66f ? amberHot
+            g.setColour (i < lit ? (frac > 0.91f ? juce::Colour (0xffff3b30)
+                                                 : frac > 0.75f ? amberHot
                                                                 : juce::Colour (0xff6fbf5a))
                                  : line.withAlpha (0.5f));
             g.fillRect (seg);
         }
     }
 
+    TapeDeckVstAudioProcessor& proc;
+    float holdDb = -200.0f;
+    bool clipLatch = false;
+    std::array<float, 512> scL {}, scR {};
+    int scW = 0;
+    double corr = 0.0;
+    float scopeScale = 1e-3f; // auto-zoom (running peak med treg decay)
+};
+
+//==============================================================================
+// PhaseButton — Ø-knapp som tegner symbolet selv (sirkel + skråstrek), så det
+// ikke blir font-avhengig (tekst-"Ø" kan se ut som Å i små størrelser).
+//==============================================================================
+class PhaseButton : public juce::ToggleButton
+{
+public:
+    PhaseButton() : juce::ToggleButton (juce::String()) { setClickingTogglesState (true); }
+
+    void paintButton (juce::Graphics& g, bool highlighted, bool down) override
+    {
+        using namespace theme;
+        auto r = getLocalBounds().toFloat().reduced (1.5f);
+        g.setColour (down ? bgDeep : (highlighted ? panel.brighter (0.12f) : panelAlt));
+        g.fillRoundedRectangle (r, 3.0f);
+        const bool on = getToggleState();
+        g.setColour (on ? amberHot : line);
+        g.drawRoundedRectangle (r, 3.0f, on ? 2.0f : 1.0f);
+        const float cx = r.getCentreX(), cy = r.getCentreY();
+        const float rad = juce::jmin (r.getWidth(), r.getHeight()) * 0.30f;
+        g.setColour (on ? amberHot : theme::text);
+        g.drawEllipse (cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, 1.8f);
+        g.drawLine (cx - rad * 0.75f, cy + rad * 0.75f, cx + rad * 0.75f, cy - rad * 0.75f, 1.8f);
+    }
+};
+
+//==============================================================================
+// MixerPanel — mikser for de 4 dekkene (nedre stripe): horisontal nivåmåler over
+// en horisontal VOL-fader, samt PAN-knott og Ø (fasevending) per kanal.
+// Alt summeres på master-bussen (post-matrise). Én kontroll per parameter.
+//==============================================================================
+class TapeDeckVstEditor::MixerPanel : public juce::Component
+{
+public:
+    static constexpr int headerH = 18, height = 92;
+
+    MixerPanel (TapeDeckVstEditor& ed, TapeDeckVstAudioProcessor& p) : editor (ed), proc (p) {}
+
+    void build()
+    {
+        for (int i = 0; i < TapeDeckVstAudioProcessor::kNumDecks; ++i)
+        {
+            const auto pf = TapeDeckVstAudioProcessor::deckPrefix (i);
+            const auto tn = "T" + juce::String (i + 1);
+            // fasevending (Ø) per spor — tegnet symbol, ikke font-glyph
+            auto b = std::make_unique<PhaseButton>();
+            if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter (pf + "phase")))
+                phaseAtts.push_back (std::make_unique<juce::ButtonParameterAttachment> (*p, *b));
+            b->setTooltip (pf + "phase - phase invert " + tn + " (polarity flip on the master bus)");
+            phaseButtons.push_back (b.get());
+            addAndMakeVisible (*b);
+            ownedButtons.push_back (std::move (b));
+            // PAN per spor (needs stereo out)
+            auto& panS = editor.addRotary (*this, pf + "pan", "PAN");
+            panS.setTooltip (pf + "pan - pan " + tn + " L/R in the stereo field (needs stereo output)");
+            panKnobs.push_back (dynamic_cast<Knob*> (panS.getParentComponent()));
+            // horisontal VOL-fader per spor (label over, verdi under, meter over der igjen)
+            auto f = std::make_unique<DeckFader> (*proc.apvts, pf + "vol", tn, true);
+            f->slider.setTooltip ("Mixer VOL " + tn + " (post-matrix, MASTER bus only - does not affect deck-to-deck) - drag, Shift=fin, Ctrl/Cmd=finer, dbl-click=reset");
+            volFaders.push_back (f.get());
+            addAndMakeVisible (*f);
+            ownedFaders.push_back (std::move (f));
+        }
+    }
+
+    juce::Rectangle<int> chanArea() const
+    {
+        auto r = getLocalBounds().reduced (4);
+        r.removeFromTop (headerH);
+        return r;
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        using namespace theme;
+        const auto r = getLocalBounds();
+        g.setColour (panel);
+        g.fillRect (r);
+        g.setColour (line);
+        g.drawRect (r, 2);
+        theme::drawScrews (g, r, line);
+
+        g.setFont (monoFont (9.0f, true));
+        g.setColour (amber);
+        g.drawText ("MIXER", 8, 3, 60, headerH - 4, juce::Justification::centredLeft);
+        g.setFont (monoFont (8.0f));
+        g.setColour (textDim);
+        g.drawText ("deck VOL + PAN -> master bus | Ø = phase invert (PAN needs stereo out)",
+                    72, 4, r.getWidth() - 80, headerH - 6, juce::Justification::centredLeft);
+
+        // horisontal nivåmåler per kanal (like lang som faderen, over den) —
+        // to tynne bars: L over, R under (i mono er de like). Med peak-hold (hvit strek).
+        const auto area = chanArea();
+        const int cw = area.getWidth() / TapeDeckVstAudioProcessor::kNumDecks;
+        for (int i = 0; i < TapeDeckVstAudioProcessor::kNumDecks; ++i)
+        {
+            const int fx = area.getX() + i * cw + 94;
+            const int fw = cw - 98;
+            // post-mikser nivå (etter matrise-OUT x VOL x Ø x PAN) — pan-resultatet syns på L/R-barene
+            drawChanMeter (g, fx, area.getY(), fw, 5, proc.mixerPeakDbL[(size_t) i].load(), holdL[(size_t) i]);
+            drawChanMeter (g, fx, area.getY() + 6, fw, 5, proc.mixerPeakDbR[(size_t) i].load(), holdR[(size_t) i]);
+        }
+    }
+
+private:
+    // hjelper: horisontal måler med peak-hold
+    static void drawChanMeter (juce::Graphics& g, int x, int y, int w, int h, float db, float& hold)
+    {
+        using namespace theme;
+        hold = juce::jmax (db, hold - 0.5f); // peak-hold decay ~15 dB/s ved 30 Hz repaint
+        if (db <= -199.0f)
+            hold = -200.0f;
+        const auto r = juce::Rectangle<int> (x, y, w, h);
+        g.setColour (bgDeep);
+        g.fillRect (r);
+        g.setColour (line);
+        g.drawRect (r, 1);
+        const float norm = juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f);
+        g.setColour (db >= -5.0f ? juce::Colour (0xffff3b30)
+                                 : db >= -15.0f ? amberHot
+                                                : juce::Colour (0xff6fbf5a));
+        g.fillRect (r.getX() + 1, r.getY() + 1,
+                    juce::jmax (0, (int) ((r.getWidth() - 2) * norm)), r.getHeight() - 2);
+        if (hold > -199.0f)
+        {
+            const int hx = r.getX() + 1 + (int) ((r.getWidth() - 2)
+                                * juce::jlimit (0.0f, 1.0f, (hold + 60.0f) / 60.0f));
+            g.setColour (juce::Colours::white.withAlpha (0.75f));
+            g.drawLine ((float) hx, (float) r.getY(), (float) hx, (float) r.getBottom(), 1.2f);
+        }
+    }
+
+public:
+
+    void resized() override
+    {
+        const auto area = chanArea();
+        const int cw = area.getWidth() / TapeDeckVstAudioProcessor::kNumDecks;
+        for (int i = 0; i < TapeDeckVstAudioProcessor::kNumDecks; ++i)
+        {
+            const auto ch = juce::Rectangle<int> (area.getX() + i * cw, area.getY(), cw, area.getHeight());
+            if (i < (int) phaseButtons.size())
+                phaseButtons[(size_t) i]->setBounds (ch.getX() + 2, ch.getCentreY() - 12, 30, 24);
+            if (i < (int) panKnobs.size() && panKnobs[(size_t) i] != nullptr)
+                panKnobs[(size_t) i]->setBounds (ch.getX() + 36, ch.getY(), 54, ch.getHeight());
+            // horisontal VOL-fader (meter over er tegnet i paint) — label over, verdi under
+            if (i < (int) volFaders.size())
+                volFaders[(size_t) i]->setBounds (ch.getX() + 94, ch.getY() + 13, cw - 98,
+                                                  ch.getHeight() - 13);
+        }
+    }
+
+private:
+    TapeDeckVstEditor& editor;
+    TapeDeckVstAudioProcessor& proc;
+    std::vector<PhaseButton*> phaseButtons;
+    std::vector<Knob*> panKnobs;
+    std::vector<DeckFader*> volFaders;
+    std::vector<std::unique_ptr<PhaseButton>> ownedButtons;
+    std::vector<std::unique_ptr<DeckFader>> ownedFaders;
+    std::vector<std::unique_ptr<juce::ButtonParameterAttachment>> phaseAtts;
+    float holdL[4] = { -200.0f, -200.0f, -200.0f, -200.0f };
+    float holdR[4] = { -200.0f, -200.0f, -200.0f, -200.0f };
+};
+
+//==============================================================================
+// CompGraph — grafisk fremstilling av kompressorens overføringskurve
+// (inn dB -> ut dB, -60..0, med terskel, knee og ratio). Oppdateres via timer.
+//==============================================================================
+class CompGraph : public juce::Component
+{
+public:
+    explicit CompGraph (TapeDeckVstAudioProcessor& p) : proc (p) {}
+
+    void paint (juce::Graphics& g) override
+    {
+        using namespace theme;
+        const auto r = getLocalBounds().toFloat().reduced (3.0f);
+        g.setColour (bgDeep);
+        g.fillRect (r);
+        g.setColour (line);
+        g.drawRect (r, 1.0f);
+
+        const double thr = proc.param ("mc_thr");                    // dB
+        const double ratio = juce::jmax (1.0, (double) proc.param ("mc_ratio"));
+        const double knee = juce::jmax (0.0, (double) proc.param ("mc_knee"));
+        auto px = [&] (double db) { return r.getX() + (float) ((db + 60.0) / 60.0) * r.getWidth(); };
+        auto py = [&] (double db) { return r.getBottom() - (float) ((db + 60.0) / 60.0) * r.getHeight(); };
+
+        // referanse y=x
+        g.setColour (line.withAlpha (0.6f));
+        g.drawLine (px (-60.0f), py (-60.0f), px (0.0f), py (0.0f), 1.0f);
+        // terskel-linje
+        g.setColour (textDim.withAlpha (0.7f));
+        g.drawLine (px ((float) thr), r.getY(), px ((float) thr), r.getBottom(), 0.5f);
+
+        // overføringskurve med myk knee
+        juce::Path curve;
+        const double t0 = thr - knee * 0.5, t1 = thr + knee * 0.5;
+        for (int i = 0; i <= 100; ++i)
+        {
+            const double in = -60.0 + 60.0 * i / 100.0;
+            double out;
+            if (in <= t0) out = in;
+            else if (in >= t1) out = thr + (in - thr) / ratio;
+            else out = in + (1.0 / ratio - 1.0) * (in - t0) * (in - t0) / (2.0 * juce::jmax (0.001, knee));
+            if (i == 0) curve.startNewSubPath (px (in), py (out));
+            else curve.lineTo (px (in), py (out));
+        }
+        g.setColour (amberHot);
+        g.strokePath (curve, juce::PathStrokeType (1.5f));
+    }
+
+private:
     TapeDeckVstAudioProcessor& proc;
 };
 
@@ -643,12 +1204,6 @@ TapeDeckVstEditor::TapeDeckVstEditor (TapeDeckVstAudioProcessor& p)
 {
     laf = std::make_unique<PluginLookAndFeel>();
     setLookAndFeel (laf.get()); // arves av alle barn
-
-    addAndMakeVisible (polyB);
-    polyB.setClickingTogglesState (true);
-    buttonAttachments.push_back (std::make_unique<juce::ButtonParameterAttachment> (
-        *dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter ("poly")), polyB));
-    polyB.setTooltip ("POLY - up to 4 held MIDI notes spread over the 4 decks");
 
     addAndMakeVisible (mgainS);
     sliderAttachments.push_back (std::make_unique<juce::SliderParameterAttachment> (
@@ -662,29 +1217,21 @@ TapeDeckVstEditor::TapeDeckVstEditor (TapeDeckVstAudioProcessor& p)
     masterHead.setFont (monoFont (9.0f, true));
     addAndMakeVisible (masterHead);
 
-    midiStatusL.setColour (juce::Label::textColourId, theme::textDim);
-    midiStatusL.setFont (monoFont (9.0f));
-    midiStatusL.setJustificationType (juce::Justification::topLeft);
-    addAndMakeVisible (midiStatusL);
+    // POLY / MIDI-status / LIM-seksjon (LIM, LIM THR, REL, LA) er fjernet fra GUI —
+    // paramene ligger fortsatt i koden (limiter kjører i DSP med default-verdier).
 
-    addAndMakeVisible (limB);
-    limB.setClickingTogglesState (true);
-    buttonAttachments.push_back (std::make_unique<juce::ButtonParameterAttachment> (
-        *dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter ("lim_on")), limB));
+    // kort hjelpetekst nederst i venstre kolonne
+    infoL.setColour (juce::Label::textColourId, theme::textDim);
+    infoL.setFont (monoFont (8.0f));
+    infoL.setJustificationType (juce::Justification::topLeft);
+    infoL.setText ("REC record | PLAY run/stop | ERASE clear | LIVE host-loop | REV reverse\n"
+                   "FLUT/WORN/EAT/SAT tape char | OUT = deck out (also to other decks)\n"
+                   "MIXER: VOL + PAN + phase per deck | COMP graph + THR/W-D/RATIO/KNEE/MAKE\n"
+                   "faders: drag 1:1, Shift=0.25x, Ctrl/Cmd=0.1x, dbl-click=reset",
+                   juce::dontSendNotification);
+    addAndMakeVisible (infoL);
 
-    addAndMakeVisible (limThrS);
-    sliderAttachments.push_back (std::make_unique<juce::SliderParameterAttachment> (
-        *dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter ("lim_thr")), limThrS));
-    limL.setColour (juce::Label::textColourId, theme::text);
-    limL.setFont (monoFont (8.5f, true));
-    limL.setJustificationType (juce::Justification::centred);
-    addAndMakeVisible (limL);
-
-    // LIM tilleggs-kontroller: release + lookahead som små rotaries
-    addRotary (*this, "lim_rel", "REL");
-    addRotary (*this, "lim_la", "LA");
-
-    // Master-kompressor
+    // Master-kompressor: toggle + THR/W-D/RATIO/KNEE/MAKE som knotter med value readout
     compHead.setColour (juce::Label::textColourId, theme::amber);
     compHead.setFont (monoFont (9.0f, true));
     addAndMakeVisible (compHead);
@@ -692,15 +1239,31 @@ TapeDeckVstEditor::TapeDeckVstEditor (TapeDeckVstAudioProcessor& p)
     mcB.setClickingTogglesState (true);
     buttonAttachments.push_back (std::make_unique<juce::ButtonParameterAttachment> (
         *dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter ("mc_on")), mcB));
-    addAndMakeVisible (mcThrS);
-    sliderAttachments.push_back (std::make_unique<juce::SliderParameterAttachment> (
-        *dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter ("mc_thr")), mcThrS));
-    mcThrL.setColour (juce::Label::textColourId, theme::text);
-    mcThrL.setFont (monoFont (8.5f, true));
-    mcThrL.setJustificationType (juce::Justification::centred);
-    addAndMakeVisible (mcThrL);
+    addRotary (*this, "mc_thr", "THR");
+    addRotary (*this, "mc_wet", "W/D");   // wet/dry på kompressoren
     addRotary (*this, "mc_ratio", "RATIO");
     addRotary (*this, "mc_knee", "KNEE");
+    addRotary (*this, "mc_gain", "MAKE"); // makeup gain etter kompressor
+    // value readouts på comp-knottene
+    auto setKnobVal = [this] (const juce::String& id, std::function<juce::String (double)> f)
+    {
+        for (auto& k : ownedKnobs)
+            if (auto* kn = dynamic_cast<Knob*> (k.get()))
+                if (kn->slider.getTooltip() == id)
+                {
+                    kn->setValueDisplay (std::move (f));
+                    return;
+                }
+    };
+    setKnobVal ("mc_thr",   [] (double v) { return juce::String (v, 1) + " dB"; });
+    setKnobVal ("mc_ratio", [] (double v) { return juce::String (v, 1) + ":1"; });
+    setKnobVal ("mc_knee",  [] (double v) { return juce::String (v, 1) + " dB"; });
+    setKnobVal ("mc_gain",  [] (double v) { return juce::String (v >= 0.0 ? "+" : "") + juce::String (v, 1) + " dB"; });
+    setKnobVal ("mc_wet",   [] (double v) { return juce::String (v * 100.0, 0) + "%"; });
+
+    // grafisk overføringskurve for kompressoren
+    compGraph = std::make_unique<CompGraph> (proc);
+    addAndMakeVisible (*compGraph);
 
     matrix = std::make_unique<MatrixPanel> (proc);
     matrix->build();
@@ -709,13 +1272,17 @@ TapeDeckVstEditor::TapeDeckVstEditor (TapeDeckVstAudioProcessor& p)
     meterPanel = std::make_unique<MeterPanel> (proc);
     addAndMakeVisible (*meterPanel);
 
+    mixerPanel = std::make_unique<MixerPanel> (*this, proc);
+    mixerPanel->build();
+    addAndMakeVisible (*mixerPanel);
+
     for (int i = 0; i < TapeDeckVstAudioProcessor::kNumDecks; ++i)
     {
         strips[(size_t) i] = std::make_unique<DeckStrip> (*this, proc, i);
         addAndMakeVisible (*strips[(size_t) i]);
     }
 
-    setSize (1040, 30 + 2 * DeckStrip::totalH + 32); // 2x2-rutenett av decks
+    setSize (1040, 30 + 2 * DeckStrip::totalH + 32 + MixerPanel::height + 4); // 2x2 decks + mikser nederst
     startTimerHz (30);
 }
 
@@ -789,7 +1356,7 @@ void TapeDeckVstEditor::paint (juce::Graphics& g)
     g.drawText ("TRANSFORMATOR TAPE DECK - VST", top.removeFromLeft (280), juce::Justification::centredLeft);
     g.setFont (monoFont (9.0f));
     g.setColour (textDim);
-    g.drawText ("4 decks | routing matrix | Neve 1073 per channel | master limiter | MIDI pitch",
+    g.drawText ("4 decks | routing matrix | preamp 1073/1081 per deck | VOL mixer + master comp",
                top, juce::Justification::centredLeft);
 }
 
@@ -799,6 +1366,9 @@ void TapeDeckVstEditor::resized()
 
     auto top = r.removeFromTop (30); // tittel-rad (tegnes i paint)
 
+    // mikser-stripe nederst (volum + pan per deck)
+    mixerPanel->setBounds (r.removeFromBottom (MixerPanel::height + 4));
+
     auto body = r;
     const int matrixW = MatrixPanel::labelW + TapeDeckVstAudioProcessor::kMatrixCols * MatrixPanel::cell + 20;
     auto left = body.removeFromLeft (matrixW);
@@ -807,55 +1377,42 @@ void TapeDeckVstEditor::resized()
     matrix->setBounds (left.removeFromTop (MatrixPanel::headerH
                                              + TapeDeckVstAudioProcessor::kMatrixRows * MatrixPanel::cell + 10));
 
-    // tomrommet under matrisen: master-seksjon (konsoll-stil, vertikale fadere) + MIDI-status
+    // venstre kolonne under matrisen: MASTER (gain) + COMP (2 rader + graf) + målere + hjelp
     auto sect = left;
-    masterHead.setBounds (sect.removeFromTop (14));
-    auto frow = sect.removeFromTop (112);
-    auto f1 = frow.removeFromLeft (80);
-    mgainS.setBounds (f1.removeFromTop (94).reduced (12, 0));
-    mgainL.setBounds (f1);
-    auto f2 = frow.removeFromLeft (80);
-    limThrS.setBounds (f2.removeFromTop (94).reduced (12, 0));
-    limL.setBounds (f2);
-    auto right = frow;
-    limB.setBounds (right.removeFromTop (24).removeFromLeft (56).reduced (2));
+    auto placeKnob = [this] (const juce::String& id, juce::Rectangle<int> b)
     {
-        int kx = right.getX();
         for (auto& k : ownedKnobs)
             if (auto* kn = dynamic_cast<Knob*> (k.get()))
-            {
-                const auto id = kn->slider.getTooltip();
-                if (id == "lim_rel" || id == "lim_la")
+                if (kn->slider.getTooltip().startsWith (id))
                 {
-                    kn->setBounds (kx, right.getY() + 2, 76, 64);
-                    kx += 78;
+                    kn->setBounds (b);
+                    return;
                 }
-            }
-    }
-    // COMP-seksjon (master-kompressor): toggle + THR-fader + RATIO/KNEE-knobs
-    compHead.setBounds (sect.removeFromTop (14));
-    auto crow = sect.removeFromTop (112);
-    mcB.setBounds (crow.removeFromTop (24).removeFromLeft (64).reduced (2));
-    auto f3 = crow.removeFromLeft (80);
-    mcThrS.setBounds (f3.removeFromTop (94).reduced (12, 0));
-    mcThrL.setBounds (f3);
-    {
-        int kx = crow.getX();
-        for (auto& k : ownedKnobs)
-            if (auto* kn = dynamic_cast<Knob*> (k.get()))
-            {
-                const auto id = kn->slider.getTooltip();
-                if (id == "mc_ratio" || id == "mc_knee")
-                {
-                    kn->setBounds (kx, crow.getY() + 2, 76, 64);
-                    kx += 78;
-                }
-            }
-    }
+    };
 
-    polyB.setBounds (sect.removeFromTop (26).removeFromLeft (120).reduced (2));
-    meterPanel->setBounds (sect.removeFromTop (130));
-    midiStatusL.setBounds (sect.reduced (2, 4));
+    // COMP-seksjon øverst i venstre kolonne: rad 1 = toggle + THR + W/D + kurve, rad 2 = RATIO/KNEE/MAKE
+    compHead.setBounds (sect.removeFromTop (14));
+    auto comp = sect.removeFromTop (130);
+    auto cr1 = comp.removeFromTop (60);
+    mcB.setBounds (cr1.getX() + 6, cr1.getY() + 4, 52, 22);
+    placeKnob ("mc_thr",  { cr1.getX() + 62,  cr1.getY(), 64, 60 });
+    placeKnob ("mc_wet",  { cr1.getX() + 130, cr1.getY(), 64, 60 });
+    compGraph->setBounds (cr1.getX() + 198, cr1.getY(), 74, 60); // grafen får resten av raden
+    auto cr2 = comp;
+    placeKnob ("mc_ratio", { cr2.getX() + 6,   cr2.getY(), 76, cr2.getHeight() });
+    placeKnob ("mc_knee",  { cr2.getX() + 86,  cr2.getY(), 76, cr2.getHeight() });
+    placeKnob ("mc_gain",  { cr2.getX() + 166, cr2.getY(), 76, cr2.getHeight() });
+
+    // hjelpetekst i midten
+    infoL.setBounds (sect.removeFromTop (44).reduced (2, 2));
+
+    // nederst: MASTER-fader rett ved siden av OUT-målerne — like høy som meteret
+    auto bottom = sect;
+    masterHead.setBounds (bottom.removeFromTop (14));
+    mgainL.setBounds (bottom.removeFromBottom (12));
+    mgainS.setBounds (bottom.getX() + 8, bottom.getY(), 36, bottom.getHeight());
+    meterPanel->setBounds (bottom.getX() + 48, bottom.getY() - 14,
+                           bottom.getWidth() - 48, bottom.getHeight() + 14);
 
     // 2x2-rutenett: deck 1-2 øverst, 3-4 nederst
     const int sw = body.getWidth() / 2;
@@ -872,30 +1429,19 @@ void TapeDeckVstEditor::timerCallback()
 {
     for (auto& s : strips)
         s->tick();
+    meterPanel->updateScope(); // goniometer-data + korrelasjon
     meterPanel->repaint(); // master-måler
-
-    // MIDI-status under matrisen: holdte noter + hva hver deck følger
-    juce::StringArray held;
-    for (int n : proc.heldNotes)
-        held.add (noteName (n));
-    juce::String t = "MIDI held: " + (held.isEmpty() ? juce::String ("-") : held.joinIntoString (" "));
-    if (proc.lastNote >= 0)
-        t += "  (last " + noteName (proc.lastNote) + ")";
-    if (proc.paramBool ("poly"))
-    {
-        juce::StringArray per;
-        for (int i = 0; i < TapeDeckVstAudioProcessor::kNumDecks; ++i)
-            if (proc.paramBool (TapeDeckVstAudioProcessor::deckPrefix (i) + "midi")
-                && proc.deckLastNote[(size_t) i] >= 0)
-                per.add ("T" + juce::String (i + 1) + "=" + noteName (proc.deckLastNote[(size_t) i]));
-        if (! per.isEmpty())
-            t += "\nPOLY: " + per.joinIntoString (" ");
-    }
-    if (t != lastMidiText)
-    {
-        lastMidiText = t;
-        midiStatusL.setText (t, juce::dontSendNotification);
-    }
+    if (proc.masterClip.exchange (false))
+        meterPanel->latchClip();
+    compGraph->repaint(); // overføringskurve følger THR/RATIO/KNEE
+    mixerPanel->repaint(); // mikser-meter (L/R + peak-hold)
+    // PAN-knottene på hvert deck er kun aktive ved stereo utgang (tooltip = d{i}_pan ...)
+    const bool stereo = proc.getBusesLayout().getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    for (auto& k : ownedKnobs)
+        if (auto* kn = dynamic_cast<Knob*> (k.get()))
+            if (kn->slider.getTooltip().contains ("_pan"))
+                kn->slider.setEnabled (stereo);
+    // (MIDI-statusvisning fjernet fra GUI — MIDI-logikk ligger fortsatt i prosessoren)
 }
 
 } // namespace tr

@@ -45,6 +45,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout TapeDeckVstAudioProcessor::m
     {
         const auto p = deckPrefix (i);
         addF (p + "loop",    "Tape length (s)",        0.5f, 30.0f, 8.0f, 0.01f);
+        addF (p + "lstart",  "Loop start (0..1 of loop)", 0.0f, 1.0f, 0.0f, 0.001f); // avspillings-region
+        addF (p + "lstop",   "Loop stop (0..1 of loop)",  0.0f, 1.0f, 1.0f, 0.001f);
         addB (p + "live",    "LIVE (follow host loop)", false);
         addF (p + "speed",   "Speed (varispeed)", 0.25f, 4.0f, 1.0f, 0.005f, 0.4f);
         addF (p + "flutter", "Flutter",               0.0f, 1.0f, 0.0f, 0.01f);
@@ -53,7 +55,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout TapeDeckVstAudioProcessor::m
         addF (p + "sat",     "Saturation (REC)",       0.0f, 1.0f, 0.0f, 0.01f);
         addB (p + "rev",     "REV (reverse)",        false);
         addF (p + "outfader", "Deck OUT fader",      0.0f, 1.0f, 1.0f, 0.01f); // post-Neve, pre-matrise
+        // mikser per deck (post-matrise, kun på master-bussen): volum + pan.
+        // pan er constant-power og brukes kun ved stereo utgang (i mono er L==R,
+        // så pan ville gjort at hard-panorert signal forsvant i mono-summen)
+        addF (p + "vol",     "Mixer volume (deck -> master)", 0.0f, 1.5f, 1.0f, 0.01f);
+        addF (p + "pan",     "Mixer pan (-1=L .. +1=R, kun stereo)", -1.0f, 1.0f, 0.0f, 0.01f);
+        addB (p + "phase",   "Mixer phase invert (Ø)", false); // polaritetsvending på master-bussen
         addB (p + "rec",     "REC",                   false);
+        addB (p + "play",    "PLAY (tape running)",    true); // av = båndet står stille (stopp)
         addB (p + "midi",    "MIDI pitch mode",      false);
         addF (p + "root",    "MIDI root (assumed note)", 0.0f, 127.0f, 24.0f, 1.0f);
 
@@ -100,6 +109,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout TapeDeckVstAudioProcessor::m
     addF ("mc_thr",   "Comp threshold (dB)",    -60.0f, 0.0f, -24.0f, 0.5f);
     addF ("mc_ratio", "Comp ratio",              1.0f, 20.0f, 4.0f, 0.1f);
     addF ("mc_knee",  "Comp knee (dB)",          0.0f, 24.0f, 6.0f, 0.5f);
+    addF ("mc_gain",  "Comp makeup gain (dB)",  -24.0f, 24.0f, 0.0f, 0.5f); // etter kompressor, før limiter
+    addF ("mc_wet",   "Comp wet/dry (1 = 100% wet)", 0.0f, 1.0f, 1.0f, 0.01f);
 
     return layout;
 }
@@ -153,6 +164,8 @@ void TapeDeckVstAudioProcessor::prepareToPlay (double sr, int maxBlock)
     }
     masterBuf.setSize (2, maxBlock);
     masterBuf.clear();
+    dryBuf.setSize (2, maxBlock);
+    dryBuf.clear();
 
     heldNotes.clear();
     lastNote = -1;
@@ -165,6 +178,20 @@ void TapeDeckVstAudioProcessor::eraseDeck (int deck)
 {
     if (deck >= 0 && deck < kNumDecks)
         decks[(size_t) deck].clear();
+}
+
+bool TapeDeckVstAudioProcessor::copyScope (float* dstL, float* dstR, int& w)
+{
+    if (! scopeLock.tryEnter())
+        return false;
+    for (int i = 0; i < 512; ++i)
+    {
+        dstL[i] = scopeL[(size_t) i];
+        dstR[i] = scopeR[(size_t) i];
+    }
+    w = scopeW;
+    scopeLock.exit();
+    return true;
 }
 
 //==============================================================================
@@ -196,6 +223,8 @@ void TapeDeckVstAudioProcessor::applyDeckParams (int i, double hostLoopSec, doub
         }
     }
     d.setLiveSync (live);
+    d.setPlaying (paramBool (p + "play"));
+    d.setLoopPoints (param (p + "lstart"), param (p + "lstop")); // start/stopp for avspilling
 
     // hastighet: i MIDI-modus overstyrer noten speed-knappen (varispeed)
     double sp = param (p + "speed");
@@ -381,18 +410,52 @@ void TapeDeckVstAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         }
     }
 
+    // per-kanal peak per deck (post-Neve + OUT-fader) — til mikser-meter (L/R) og deck-LED
+    for (int i = 0; i < kNumDecks; ++i)
+    {
+        const float pl = deckCh[(size_t) i].getMagnitude (0, 0, n);
+        const float pr = deckCh[(size_t) i].getMagnitude (1, 0, n);
+        deckPeakDbL[(size_t) i].store (pl > 0.0f ? 20.0f * std::log10 (pl) : -200.0f);
+        deckPeakDbR[(size_t) i].store (pr > 0.0f ? 20.0f * std::log10 (pr) : -200.0f);
+    }
+
     // --- master: IN + decks via matrisen, mastervolum, limiter ---
     masterBuf.clear();
     const float gInOut = param (mxId (0, kNumDecks));
     if (gInOut > 0.0f)
         for (int c = 0; c < 2; ++c)
             masterBuf.addFrom (c, 0, inBuf, c, 0, n, gInOut);
+    const bool stereoOut = nch >= 2; // pan kun ved stereo utgang (se makeLayout)
     for (int j = 0; j < kNumDecks; ++j)
     {
         const float g = param (mxId (j + 1, kNumDecks));
         if (g > 0.0f)
-            for (int c = 0; c < 2; ++c)
-                masterBuf.addFrom (c, 0, deckCh[(size_t) j], c, 0, n, g);
+        {
+            // mikser per deck: fase (Ø) + volum + constant-power pan på master-bussen
+            const float pol = paramBool (deckPrefix (j) + "phase") ? -1.0f : 1.0f;
+            float gl = g * param (deckPrefix (j) + "vol") * pol;
+            float gr = gl;
+            if (stereoOut)
+            {
+                const float pan = param (deckPrefix (j) + "pan"); // -1..+1
+                const float a = (pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f;
+                gl *= std::cos (a);
+                gr *= std::sin (a);
+            }
+            masterBuf.addFrom (0, 0, deckCh[(size_t) j], 0, 0, n, gl);
+            masterBuf.addFrom (1, 0, deckCh[(size_t) j], 1, 0, n, gr);
+
+            // post-mikser peak per kanal (etter matrise-OUT, VOL, Ø, PAN) — det mikser-meteret viser
+            const float bl = deckCh[(size_t) j].getMagnitude (0, 0, n) * std::abs (gl);
+            const float br = deckCh[(size_t) j].getMagnitude (1, 0, n) * std::abs (gr);
+            mixerPeakDbL[(size_t) j].store (bl > 0.0f ? 20.0f * std::log10 (bl) : -200.0f);
+            mixerPeakDbR[(size_t) j].store (br > 0.0f ? 20.0f * std::log10 (br) : -200.0f);
+        }
+        else
+        {
+            mixerPeakDbL[(size_t) j].store (-200.0f);
+            mixerPeakDbR[(size_t) j].store (-200.0f);
+        }
     }
 
     const float mg = juce::Decibels::decibelsToGain (param ("mgain"));
@@ -406,7 +469,33 @@ void TapeDeckVstAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     mcomp.setParams (param ("mc_thr"), param ("mc_ratio"), paramBool ("mc_on"));
     mcomp.setKnee (param ("mc_knee"));
     if (paramBool ("mc_on"))
+    {
+        // tørr kopi før kompressor (for wet/dry)
+        if (dryBuf.getNumSamples() < n || dryBuf.getNumChannels() < 2)
+            dryBuf.setSize (2, n);
+        dryBuf.copyFrom (0, 0, masterBuf, 0, 0, n);
+        dryBuf.copyFrom (1, 0, masterBuf, 1, 0, n);
+
         mcomp.processBuffer (masterBuf);
+        // makeup gain etter kompressoren (gir tilbake nivå tapt til gain-reduksjon)
+        const float mk = juce::Decibels::decibelsToGain (param ("mc_gain"));
+        if (mk != 1.0f)
+        {
+            masterBuf.applyGain (0, 0, n, mk);
+            masterBuf.applyGain (1, 0, n, mk);
+        }
+
+        // wet/dry: bland inn tørt signal
+        const float wet = param ("mc_wet");
+        if (wet < 1.0f)
+        {
+            const float dry = 1.0f - wet;
+            masterBuf.applyGain (0, 0, n, wet);
+            masterBuf.applyGain (1, 0, n, wet);
+            masterBuf.addFrom (0, 0, dryBuf, 0, 0, n, dry);
+            masterBuf.addFrom (1, 0, dryBuf, 1, 0, n, dry);
+        }
+    }
 
     if (paramBool ("lim_on"))
     {
@@ -416,16 +505,33 @@ void TapeDeckVstAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         limiter.process (masterBuf, 0, n);
     }
 
+    // goniometer: dekimer L/R (hver 4. sample) inn i ringbuffer — ikke-blokkerende
+    if (scopeLock.tryEnter())
+    {
+        for (int i = 0; i < n; i += 4)
+        {
+            scopeL[(size_t) scopeW] = masterBuf.getSample (0, i);
+            scopeR[(size_t) scopeW] = masterBuf.getNumChannels() > 1 ? masterBuf.getSample (1, i)
+                                                                      : masterBuf.getSample (0, i);
+            scopeW = (scopeW + 1) & 511;
+        }
+        scopeLock.exit();
+    }
+
     for (int c = 0; c < nch; ++c)
         buffer.copyFrom (c, 0, masterBuf, juce::jmin (c, masterBuf.getNumChannels() - 1), 0, n);
 
-    // målere: master peak + GR fra kompressor/limiter
-    float peak = 0.0f;
-    for (int c = 0; c < masterBuf.getNumChannels(); ++c)
-        peak = juce::jmax (peak, masterBuf.getMagnitude (c, 0, n));
+    // målere: master peak per kanal + GR fra kompressor/limiter (etter limiter)
+    const float peakL = masterBuf.getMagnitude (0, 0, n);
+    const float peakR = masterBuf.getNumChannels() > 1 ? masterBuf.getMagnitude (1, 0, n) : peakL;
+    const float peak = juce::jmax (peakL, peakR);
+    masterPeakDbL.store (peakL > 0.0f ? 20.0f * std::log10 (peakL) : -200.0f);
+    masterPeakDbR.store (peakR > 0.0f ? 20.0f * std::log10 (peakR) : -200.0f);
     masterPeakDb.store (peak > 0.0f ? 20.0f * std::log10 (peak) : -200.0f);
+    if (peak >= 1.0f)
+        masterClip.store (true);
     compGrDb.store (juce::jmax (0.0f, -mcomp.currentGainDb()));
-    limGrDb.store (juce::jmax (0.0f, limiter.grNow()));
+    limGrDb.store (juce::jmax (0.0f, -limiter.grNow())); // grNow() er negativ dB (gain) — neger til GR
 
     // neste blokk: deck-utganger (post-Neve) kan routes til andre decks REC
     for (int i = 0; i < kNumDecks; ++i)

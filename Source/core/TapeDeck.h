@@ -55,6 +55,27 @@ public:
     void setEat (double e) noexcept { eat_ = e; }          // 0..1 — "spiser båndet": brå dropouts + pitch-glitch
     void setReverse (bool on) noexcept { reverse_ = on; }  // båndet spilles BAKLENGS (reversal)
     bool reverse() const noexcept { return reverse_.load(); }
+    // Loop start/stopp som fraksjon (0..1) av det som looper (span). Kun avspilling
+    // (readPos) wrappes innenfor [start, stop) — opptak skriver fortsatt hele båndet.
+    // Start og stopp kan IKKE krysse hverandre (REV håndterer revers).
+    void setLoopPoints (double startFrac, double stopFrac) noexcept
+    {
+        double s = juce::jlimit (0.0, 1.0, startFrac);
+        double e = juce::jlimit (0.0, 1.0, stopFrac);
+        if (s > e - 0.01)
+        {
+            if (s >= e) s = juce::jmax (0.0, e - 0.01); // start bouncer tilbake
+            else        e = juce::jmin (1.0, s + 0.01); // stopp skyves med
+        }
+        startFrac_ = s;
+        stopFrac_ = e;
+    }
+
+    // PLAY/STOP: når av, holdes båndet stille (readPos står stille, output = 0)
+    void setPlaying (bool on) noexcept { playing_ = on; }
+    bool playing() const noexcept { return playing_.load(); }
+    double loopStartFrac() const noexcept { return startFrac_.load(); }
+    double loopStopFrac() const noexcept { return stopFrac_.load(); }
     void setRecording (bool on) noexcept;
     bool isRecording() const noexcept { return recording_.load(); }
     bool hasTape() const noexcept { return tape_.load(); }
@@ -65,6 +86,10 @@ public:
     // in-place: ved opptak skrives input til loopen og monitor ut;
     // ellers spilles loopen av med nåværende speed/flutter/worn.
     void process (juce::AudioBuffer<float>& buf, int startSample, int numSamples);
+
+    // GUI (read-only): ned-samplet bølgeform av det som looper nå (mono bånd).
+    // playhead ut som 0..1 innenfor span. Returnerer false hvis ingen tape / lås opptatt.
+    bool getWaveform (float* dst, int numPoints, double& playhead);
 
     double tapePosition() const noexcept; // 0..1 — for GUI (spolehjul)
 
@@ -81,8 +106,17 @@ private:
     std::atomic<bool> tape_ { false };
     std::atomic<bool> liveSync_ { false };
     std::atomic<double> loopPhase_ { -1.0 };
+    std::atomic<double> startFrac_ { 0.0 }, stopFrac_ { 1.0 }; // loop start/stopp (fraksjon av span)
+    double s0sm_ = 0.0, s1sm_ = 0.0; // slewede regiongrenser (kun lydtråd) — unngår knepp ved live-endring
+    std::atomic<bool> playing_ { true }; // PLAY/STOP
+    bool overdub_ = false; // andre REC på eksisterende bånd = overdub (loop starter med én gang)
+    double rpPrev_ = 0.0, rpCont_ = 0.0; // for crossfade ved loop-wrap
+    int xf_ = 0;
+    static constexpr int xfLen_ = 256; // ~6 ms crossfade ved 44.1k
     juce::Random rnd;
     int eatLeft = 0; // gjenstående samples av en "spiser båndet"-burst
+    double eatGain_ = 1.0, eatDepth_ = 0.03;  // dropout-gain (rampe) og dybde på nåværende burst
+    double eatGlide_ = 1.0, eatGlideT_ = 1.0;  // pitch-glitch slew (mål ved burst-start)
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TapeDeck)
 };

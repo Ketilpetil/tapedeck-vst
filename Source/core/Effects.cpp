@@ -35,13 +35,24 @@ static void cookbook (double& b0, double& b1, double& b2, double& a0, double& a1
             a1 =   -2 * cosw;
             a2 =    1 - alpha / A;
             break;
-        default: // high shelf
+        case 2: // high shelf
             b0 =    A * ((A + 1) + (A - 1) * cosw + 2 * std::sqrt (A) * alpha);
             b1 = -2 * A * ((A - 1) + (A + 1) * cosw);
             b2 =    A * ((A + 1) + (A - 1) * cosw - 2 * std::sqrt (A) * alpha);
             a0 =        (A + 1) - (A - 1) * cosw + 2 * std::sqrt (A) * alpha;
             a1 =    2 * ((A - 1) - (A + 1) * cosw);
             a2 =        (A + 1) - (A - 1) * cosw - 2 * std::sqrt (A) * alpha;
+            break;
+        case 3: // high pass (RBJ, Q) — v2.30
+            b0 =  (1.0 + cosw) / 2.0; b1 = -(1.0 + cosw); b2 = (1.0 + cosw) / 2.0;
+            a0 =   1.0 + alpha;       a1 = -2.0 * cosw;  a2 = 1.0 - alpha;
+            break;
+        case 4: // low pass (RBJ, Q) — v2.30
+            b0 =  (1.0 - cosw) / 2.0; b1 =  (1.0 - cosw); b2 = (1.0 - cosw) / 2.0;
+            a0 =   1.0 + alpha;       a1 = -2.0 * cosw;  a2 = 1.0 - alpha;
+            break;
+        default: // ukjent type: bypass
+            b0 = 1.0; b1 = 0.0; b2 = 0.0; a0 = 1.0; a1 = 0.0; a2 = 0.0;
             break;
     }
 }
@@ -74,6 +85,20 @@ void Biquad::setHighShelf (double f, double sr, double g)
     setCoeffs (b0, b1, b2, a0, a1, a2);
 }
 
+void Biquad::setHighPass (double f, double sr, double q)
+{
+    double b0, b1, b2, a0, a1, a2;
+    cookbook (b0, b1, b2, a0, a1, a2, 3, f, sr, 0.0, q);
+    setCoeffs (b0, b1, b2, a0, a1, a2);
+}
+
+void Biquad::setLowPass (double f, double sr, double q)
+{
+    double b0, b1, b2, a0, a1, a2;
+    cookbook (b0, b1, b2, a0, a1, a2, 4, f, sr, 0.0, q);
+    setCoeffs (b0, b1, b2, a0, a1, a2);
+}
+
 void Biquad::setBypass()
 {
     b0 = 1; b1 = 0; b2 = 0; a1 = 0; a2 = 0;
@@ -98,29 +123,53 @@ void ThreeBandEQ::setGains (float l, float m, float h)
     lowDb = l; midDb = m; highDb = h;
 }
 
-void ThreeBandEQ::updateCoeffs()
+void ThreeBandEQ::setFreqs (float lHz, float mHz, float mQ, float hHz) // v2.33: sweepbart
 {
-    low[0].setLowShelf (120.0, sampleRate, lastLow);  low[1].setLowShelf (120.0, sampleRate, lastLow);
-    mid[0].setPeak (1000.0, sampleRate, lastMid, 0.9); mid[1].setPeak (1000.0, sampleRate, lastMid, 0.9);
-    high[0].setHighShelf (8000.0, sampleRate, lastHigh); high[1].setHighShelf (8000.0, sampleRate, lastHigh);
+    // clamp til gyldige områder (samme som autoRange)
+    lowHz  = juce::jlimit (60.0f, 400.0f, lHz);
+    midHz  = juce::jlimit (200.0f, 5000.0f, mHz);
+    midQ   = juce::jlimit (0.3f, 8.0f, mQ);
+    highHz = juce::jlimit (2000.0f, 12000.0f, hHz);
+}
+
+void ThreeBandEQ::setPresence (float pDb, float pHz, bool pn) // v3.06
+{
+    presDb = pDb; presHz = pHz; punch = pn;
 }
 
 void ThreeBandEQ::processBuffer (juce::AudioBuffer<float>& buf)
 {
     const float l = lowDb.load(), m = midDb.load(), h = highDb.load();
-    const bool changed = (l != lastLow || m != lastMid || h != lastHigh);
+    // v2.33: frekvenser/Q er også en del av "changed" — samme anti-zipper glide
+    const float lHz = lowHz.load(), mHz = midHz.load(), mQ = midQ.load(), hHz = highHz.load();
+    const float pDb = presDb.load(), pHz = presHz.load(); const bool pn = punch.load(); // v3.06
+    const bool changed = (l != lastLow || m != lastMid || h != lastHigh
+                          || lHz != lastLowHz || mHz != lastMidHz || mQ != lastMidQ || hHz != lastHighHz
+                          || pDb != lastPresDb || pHz != lastPresHz || pn != lastPunch); // v3.06
     if (changed)
     {
         lastLow = l; lastMid = m; lastHigh = h;
+        lastLowHz = lHz; lastMidHz = mHz; lastMidQ = mQ; lastHighHz = hHz;
+        lastPresDb = pDb; lastPresHz = pHz; lastPunch = pn; // v3.06
         // prev = forrige mål (første gang: bypass), targ = nye koeffisienter
         Biquad t;
+        const double fLow = jmin ((double) lHz, sampleRate * 0.49);
+        const double fMid = jmin ((double) mHz, sampleRate * 0.49);
+        const double fHigh = jmin ((double) hHz, sampleRate * 0.49);
         for (int c = 0; c < 2; ++c)
         {
-            for (int k = 0; k < 3; ++k)
+            for (int k = 0; k < 4; ++k)
                 prev[c][k] = haveTarg ? targ[c][k] : Coeffs{};
-            t.setLowShelf (120.0, sampleRate, l);   t.getCoeffs (targ[c][0].b0, targ[c][0].b1, targ[c][0].b2, targ[c][0].a1, targ[c][0].a2);
-            t.setPeak (1000.0, sampleRate, m, 0.9); t.getCoeffs (targ[c][1].b0, targ[c][1].b1, targ[c][1].b2, targ[c][1].a1, targ[c][1].a2);
-            t.setHighShelf (8000.0, sampleRate, h); t.getCoeffs (targ[c][2].b0, targ[c][2].b1, targ[c][2].b2, targ[c][2].a1, targ[c][2].a2);
+            t.setLowShelf (fLow, sampleRate, l);    t.getCoeffs (targ[c][0].b0, targ[c][0].b1, targ[c][0].b2, targ[c][0].a1, targ[c][0].a2);
+            t.setPeak (fMid, sampleRate, m, (double) mQ); t.getCoeffs (targ[c][1].b0, targ[c][1].b1, targ[c][1].b2, targ[c][1].a1, targ[c][1].a2);
+            t.setHighShelf (fHigh, sampleRate, h);  t.getCoeffs (targ[c][2].b0, targ[c][2].b1, targ[c][2].b2, targ[c][2].a1, targ[c][2].a2);
+            // v3.06: 4. bånd = presence (klokkebånd); ved PUNCH knyttes kutt+boost ved samme
+            // frekvens i lav bånd (Pultec-stil): peak på fLow med motsatt fortegn av shelf
+            if (pn && l < 0.0f)
+                t.setPeak (fLow, sampleRate, -l * 0.7, 1.0);
+            else
+                t.setPeak (jmin ((double) pHz, sampleRate * 0.49), sampleRate, pDb, 0.9);
+            t.getCoeffs (targ[c][3].b0, targ[c][3].b1, targ[c][3].b2, targ[c][3].a1, targ[c][3].a2);
         }
         haveTarg = true;
     }
@@ -136,7 +185,7 @@ void ThreeBandEQ::processBuffer (juce::AudioBuffer<float>& buf)
         {
             const float f = changed ? jmin (1.0f, (float) (i + 1) / (float) fadeN) : 1.0f;
             float x = buf.getSample (c, i);
-            for (int k = 0; k < 3; ++k)
+            for (int k = 0; k < 4; ++k)
             {
                 const Coeffs& A = prev[c][k];
                 const Coeffs& B = targ[c][k];
@@ -168,6 +217,22 @@ void Compressor::setKnee (float k)
     knee = jlimit (0.0f, 48.0f, k);
 }
 
+// v2.33: justerbare attack/release (ms) — koeffisienter caches og oppdateres i processBuffer
+void Compressor::setAttackRelease (float a, float r)
+{
+    attMs = jlimit (0.1f, 500.0f, a);
+    relMs = jlimit (1.0f, 2000.0f, r);
+}
+
+void Compressor::setAutoMakeup (bool on) { autoMakeup = on; }
+
+// v3.06: maskinvalg — faste kurver/tidskonstanter fra klassiske originaler
+// (ZamComp-referanse for detektor/gain-arbeidsflyt)
+void Compressor::setMachine (int m) { machine = juce::jlimit (0, 3, m); }
+
+// v3.06: sidekjede-HP — detektoren leser høypass-filtrert signal når satt
+void Compressor::setSidechainHp (float hz) { scHpHz = juce::jlimit (0.0f, 8000.0f, hz); }
+
 void Compressor::processBuffer (juce::AudioBuffer<float>& buf)
 {
     if (! enabled.load())
@@ -175,23 +240,56 @@ void Compressor::processBuffer (juce::AudioBuffer<float>& buf)
         gainDbSm = 0.0f;
         return;
     }
-    const float t = thr.load(), r = jmax (1.0f, ratio.load());
-    const float k = knee.load();
+    const float t = thr.load();
+    // v3.06: maskin-spesifikke justeringer av ratio/kne/tidskonstanter
+    const int mach = machine.load();
+    float r = jmax (1.0f, ratio.load());
+    float k = knee.load();
+    float aMs = attMs.load(), rMs = relMs.load();
+    if (mach == 0)       { aMs = jmin (aMs, 0.5f);  rMs = jmin (rMs, 60.0f);  k = jmax (k, 6.0f); }  // FET: rask, trøkk
+    else if (mach == 1)  { aMs = jmax (aMs, 5.0f);  rMs = jmax (rMs, 250.0f); k = jmax (k, 12.0f); } // opto: myk, glatting
+    else if (mach == 2)  { aMs = jmax (aMs, 10.0f); rMs = jmax (rMs, 200.0f); k = jmax (k, 3.0f); r = 1.0f + (r - 1.0f) * 0.8f; } // vari-mu: programavhengig
+    // mach == 3 (VCA): ren — parametre brukes som de er
+    // v2.33: attack/release fra parametre (cache coef ved endring)
+    if (aMs != lastAttMs) { attackCoef  = std::exp (-1.0 / (jmax (0.1, (double) aMs) * sampleRate * 0.001)); lastAttMs = aMs; }
+    if (rMs != lastRelMs) { releaseCoef = std::exp (-1.0 / (jmax (1.0, (double) rMs) * sampleRate * 0.001)); lastRelMs = rMs; }
     // Auto-makeup for myk kne: kompenserer kompresjonen akkurat ved terskelen,
     // slik at et signal på terskelnivå ikke endres når kne øker (konstant ut-gain).
-    const float makeupDb = k > 0.0f ? (1.0f - 1.0f / r) * k * 0.125f : 0.0f;
+    float makeupDb = k > 0.0f ? (1.0f - 1.0f / r) * k * 0.125f : 0.0f;
+    // v2.33: auto-makeup — halvparten av maksimal GR ved terskelen legges til,
+    // slik at gjennomsnittlig ut-nivå (RMS) holdes oppe når kompressoren jobber
+    if (autoMakeup.load() && t < 0.0f)
+        makeupDb += (1.0f - 1.0f / r) * (-t) * 0.5f;
     const float makeup = juce::Decibels::decibelsToGain (makeupDb);
     const int n = buf.getNumSamples();
     const int chs = jmin (2, buf.getNumChannels());
+    const float scHp = scHpHz.load();
+    if (scHp > 1.0f && std::abs (scHp - lastScHp) > 1e-3f)
+    { scB.setHighPass (scHp, sampleRate, 0.707); lastScHp = scHp; }
     for (int i = 0; i < n; ++i)
     {
         float peak = 0.0f;
         for (int c = 0; c < chs; ++c)
-            peak = jmax (peak, std::abs (buf.getSample (c, i)));
+        {
+            const float x = buf.getSample (c, i);
+            // v3.06: ved sidekjede-HP detekteres på filtrert signal
+            peak = jmax (peak, scHp > 1.0f ? std::abs (scB.process (x, scSt[c])) : std::abs (x));
+        }
 
         // envelope follower
-        const float coef = peak > env ? (float) attackCoef : (float) releaseCoef;
-        env = coef * env + (1.0f - coef) * peak;
+        float coef = peak > env ? (float) attackCoef : (float) releaseCoef;
+        // v3.06: opto/vari-mu får ekstra treg andre nivå (programavhengig release)
+        if (mach == 1 || mach == 2)
+        {
+            const float slowCoef = std::exp (-1.0f / (float) (sampleRate * 0.35)); // ~350 ms
+            envSlow = slowCoef * envSlow + (1.0f - slowCoef) * peak;
+            if (peak <= env)
+                coef = std::min (coef, slowCoef);
+            env = coef * env + (1.0f - coef) * peak;
+            env = std::max (env, envSlow * 0.999f); // aldri raskere enn tregeste nivå
+        }
+        else
+            env = coef * env + (1.0f - coef) * peak;
 
         const float envDb = juce::Decibels::gainToDecibels (env + 1e-9f);
         const float over = envDb - t; // >0 = over terskelen
@@ -217,6 +315,122 @@ void Compressor::processBuffer (juce::AudioBuffer<float>& buf)
         gainDbSm = gcoef * gainDbSm + (1.0f - gcoef) * target;
 
         const float g = juce::Decibels::decibelsToGain (gainDbSm) * makeup;
+        for (int c = 0; c < chs; ++c)
+            buf.setSample (c, i, buf.getSample (c, i) * g);
+    }
+}
+
+//==============================================================================
+// v2.33: TiltEQ — to-bånds tilt på mixbusser (lav bånd +t @ 250 Hz, diskant −t @ 4 kHz)
+void TiltEQ::setSampleRate (double sr)
+{
+    sampleRate = sr;
+    lastTilt = 9999.0f;
+}
+
+void TiltEQ::setTiltDb (float t) { tiltDb = jlimit (-6.0f, 6.0f, t); }
+
+void TiltEQ::processBuffer (juce::AudioBuffer<float>& buf)
+{
+    const float t = tiltDb.load();
+    const bool changed = t != lastTilt;
+    if (changed)
+    {
+        lastTilt = t;
+        Biquad b;
+        const double fLow = jmin (250.0, sampleRate * 0.49);
+        const double fHigh = jmin (4000.0, sampleRate * 0.49);
+        for (int c = 0; c < 2; ++c)
+        {
+            for (int k = 0; k < 2; ++k)
+                prev[c][k] = haveTarg ? targ[c][k] : Coeffs{};
+            b.setLowShelf (fLow, sampleRate, (double) t);   b.getCoeffs (targ[c][0].b0, targ[c][0].b1, targ[c][0].b2, targ[c][0].a1, targ[c][0].a2);
+            b.setHighShelf (fHigh, sampleRate, (double) -t); b.getCoeffs (targ[c][1].b0, targ[c][1].b1, targ[c][1].b2, targ[c][1].a1, targ[c][1].a2);
+        }
+        haveTarg = true;
+    }
+    const int n = buf.getNumSamples();
+    const int chs = jmin (2, buf.getNumChannels());
+    for (int c = 0; c < chs; ++c)
+    {
+        BiquadState* s = st[c];
+        const int fadeN = jmax (1, jmin (n, (int) (0.005 * sampleRate)));
+        for (int i = 0; i < n; ++i)
+        {
+            const float f = changed ? jmin (1.0f, (float) (i + 1) / (float) fadeN) : 1.0f;
+            float x = buf.getSample (c, i);
+            for (int k = 0; k < 2; ++k)
+            {
+                const Coeffs& A = prev[c][k];
+                const Coeffs& B = targ[c][k];
+                x = Biquad::processC (x, s[k],
+                                       A.b0 + (B.b0 - A.b0) * f, A.b1 + (B.b1 - A.b1) * f,
+                                       A.b2 + (B.b2 - A.b2) * f, A.a1 + (B.a1 - A.a1) * f,
+                                       A.a2 + (B.a2 - A.a2) * f);
+            }
+            buf.setSample (c, i, x);
+        }
+    }
+}
+
+//==============================================================================
+// v2.33: ProgCompressor — RMS programkompressor (myk kne 12 dB) for mixbusser
+void ProgCompressor::setSampleRate (double sr)
+{
+    sampleRate = sr;
+    attackCoef  = std::exp (-1.0 / (0.010 * sr));
+    releaseCoef = std::exp (-1.0 / (0.200 * sr));
+    rmsCoef     = std::exp (-1.0 / (0.010 * sr)); // 10 ms RMS-vindu
+}
+
+void ProgCompressor::setParams (float t, float r, float a, float rel, bool on)
+{
+    thr = t; ratio = jmax (1.0f, r);
+    attMs = jlimit (0.1f, 500.0f, a);
+    relMs = jlimit (1.0f, 2000.0f, rel);
+    enabled = on;
+}
+
+void ProgCompressor::processBuffer (juce::AudioBuffer<float>& buf)
+{
+    if (! enabled.load())
+    {
+        gainDbSm = 0.0f;
+        return;
+    }
+    const float t = thr.load(), r = jmax (1.0f, ratio.load());
+    const float aMs = attMs.load(), rMs = relMs.load();
+    if (aMs != lastAttMs) { attackCoef  = std::exp (-1.0 / (jmax (0.1, (double) aMs) * sampleRate * 0.001)); lastAttMs = aMs; }
+    if (rMs != lastRelMs) { releaseCoef = std::exp (-1.0 / (jmax (1.0, (double) rMs) * sampleRate * 0.001)); lastRelMs = rMs; }
+    const float k = 12.0f; // fast myk kne
+    const int n = buf.getNumSamples();
+    const int chs = jmin (2, buf.getNumChannels());
+    for (int i = 0; i < n; ++i)
+    {
+        float sumSq = 0.0f;
+        for (int c = 0; c < chs; ++c)
+        {
+            const float x = buf.getSample (c, i);
+            sumSq += x * x;
+        }
+        const float rms = std::sqrt (sumSq / jmax (1, chs) + 1e-12f);
+        rmsEnv = (float) rmsCoef * rmsEnv + (1.0f - (float) rmsCoef) * rms;
+
+        const float envDb = juce::Decibels::gainToDecibels (rmsEnv + 1e-9f);
+        const float over = envDb - t;
+        float target = 0.0f;
+        const float x2 = 2.0f * over;
+        if (x2 < -k)
+            target = 0.0f;
+        else if (x2 <= k)
+            target = (1.0f / r - 1.0f) * (over + k * 0.5f) * (over + k * 0.5f) / (2.0f * k);
+        else
+            target = -over * (1.0f - 1.0f / r);
+
+        const float gcoef = target < gainDbSm ? (float) attackCoef : (float) releaseCoef;
+        gainDbSm = gcoef * gainDbSm + (1.0f - gcoef) * target;
+
+        const float g = juce::Decibels::decibelsToGain (gainDbSm);
         for (int c = 0; c < chs; ++c)
             buf.setSample (c, i, buf.getSample (c, i) * g);
     }

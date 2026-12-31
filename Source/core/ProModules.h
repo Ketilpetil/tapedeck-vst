@@ -137,6 +137,18 @@ public:
     void setBypass (bool b) { bypassed.store (b); }
     bool isBypassed() const { return bypassed.load(); }
 
+    // v2.95: ekstern sidechain key — når satt brukes denne bufferen i detektoren i stedet for buf
+    const juce::AudioBuffer<float>* extKey = nullptr;
+    float detSample (const juce::AudioBuffer<float>& buf, int c, int absIdx) const
+    {
+        if (extKey != nullptr && absIdx >= 0 && absIdx < extKey->getNumSamples())
+        {
+            const int kc = juce::jmin (c, extKey->getNumChannels() - 1);
+            return kc >= 0 ? extKey->getSample (kc, absIdx) : 0.0f;
+        }
+        return buf.getSample (juce::jmin (c, buf.getNumChannels() - 1), absIdx);
+    }
+
     // GR-historie (dB, positiv = reduksjon) for visualisering — skriv én verdi per blokk
     void pushGR (float grDb)
     {
