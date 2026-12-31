@@ -26,6 +26,8 @@ warning). If you get a "cannot be opened" warning anyway, the included
 installer script already removes the quarantine flag — otherwise right-click
 the `.vst3` → "Open" once, or run `xattr -cr ~/Library/Audio/Plug-Ins/VST3/TapeDeck.vst3`.
 
+![TapeDeck v0.2.0-beta1 — 4 decks, routing matrix, Neve preamps, master comp + mixer](docs/screenshot.jpg)
+
 TapeDeck is a 4-track tape-looper/saturator plugin. The tape engine is the
 **same DSP code as the tape deck in the Transformator DAW**, so it behaves
 exactly like the hardware-inspired decks there: varispeed pitch (speed
