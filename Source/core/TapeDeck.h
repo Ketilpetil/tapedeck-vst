@@ -92,6 +92,11 @@ public:
     bool getWaveform (float* dst, int numPoints, double& playhead);
 
     double tapePosition() const noexcept; // 0..1 — for GUI (spolehjul)
+    double getSampleRate() const noexcept { return sampleRate; }
+    // Kopierer loop-regionen [startFrac, stopFrac) av det som faktisk looper (mono,
+    // lineær interpolert) til `out`. Returnerer antall samples (0 = ingen tape/loop).
+    // Brukes av "bounce" (WAV-eksport).
+    int copyLoopRegion (std::vector<float>& out) noexcept;
 
 private:
     double sampleRate = 44100.0;
@@ -113,6 +118,17 @@ private:
     double rpPrev_ = 0.0, rpCont_ = 0.0; // for crossfade ved loop-wrap
     int xf_ = 0;
     static constexpr int xfLen_ = 256; // ~6 ms crossfade ved 44.1k
+    // anti-aliasing ved varispeed (2-polet lavpass som følger speed) + head bump
+    double aa1_ = 0.0, aa2_ = 0.0, bump_ = 0.0;
+    // båndmodell ved REC-metning: pre-LP (HF self-erasure), hysterese-lite, DC-block
+    double satLp_ = 0.0, hys_ = 0.0, satPrev_ = 0.0, dcX_ = 0.0, dcY_ = 0.0;
+    // Jiles-Atherton hysterese-state + scrape flutter + HQ-sat
+    double jaM_ = 0.0, jaH_ = 0.0, satLpPrev_ = 0.0;
+    double scrapeF_ = 120.0, scrapeAmp_ = 0.0;
+    std::atomic<bool> hq_ { true }; // 2x oversamplet metning (halverer aliasing fra ulineæriteten)
+public:
+    void setHqSat (bool on) noexcept { hq_ = on; }
+private:
     juce::Random rnd;
     int eatLeft = 0; // gjenstående samples av en "spiser båndet"-burst
     double eatGain_ = 1.0, eatDepth_ = 0.03;  // dropout-gain (rampe) og dybde på nåværende burst

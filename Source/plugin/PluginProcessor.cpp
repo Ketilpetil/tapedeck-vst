@@ -1,7 +1,9 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace tr {
 
@@ -15,7 +17,73 @@ juce::String TapeDeckVstAudioProcessor::rowName (int row)
 juce::String TapeDeckVstAudioProcessor::colName (int col)
 {
     if (col >= kNumDecks) return "OUT";
-    return "TAPE" + juce::String (col + 1); // kolonnen = REC-inngangen til det decket
+    return "TAPE " + juce::String (col + 1); // kolonnen = REC-inngangen til det decket
+}
+
+//==============================================================================
+// K-veining (ITU-R BS.1770) for LUFS — biquad-koeffisienter fra analog prototype,
+// beregnet for faktisk samplingsfrekvens (libebur128-metoden)
+void TapeDeckVstAudioProcessor::designKWeight (double fs)
+{
+    const double pi = juce::MathConstants<double>::pi;
+    // stage 1: high shelf, f0 = 1681.97 Hz, +4 dB, Q = 0.7072
+    {
+        const double f0 = 1681.9744509555319, G = 3.999843853973347, Q = 0.7071752369554196;
+        const double K = std::tan (pi * f0 / fs);
+        const double Vh = std::pow (10.0, G / 20.0);
+        const double Vb = std::pow (Vh, 0.4996667741545416);
+        const double a0 = 1.0 + K / Q + K * K;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            auto& b = kSt1[ch];
+            b.b0 = (Vh + Vb * K / Q + K * K) / a0;
+            b.b1 = 2.0 * (K * K - Vh) / a0;
+            b.b2 = (Vh - Vb * K / Q + K * K) / a0;
+            b.a1 = 2.0 * (K * K - 1.0) / a0;
+            b.a2 = (1.0 - K / Q + K * K) / a0;
+            b.z1 = b.z2 = 0.0;
+        }
+    }
+    // stage 2: RLB highpass, f0 = 38.14 Hz, Q = 0.5003
+    {
+        const double f0 = 38.13547087602444, Q = 0.5003270373238773;
+        const double K = std::tan (pi * f0 / fs);
+        const double a0 = 1.0 + K / Q + K * K;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            auto& b = kSt2[ch];
+            b.b0 = 1.0 / a0; b.b1 = -2.0 / a0; b.b2 = 1.0 / a0;
+            b.a1 = 2.0 * (K * K - 1.0) / a0;
+            b.a2 = (1.0 - K / Q + K * K) / a0;
+            b.z1 = b.z2 = 0.0;
+        }
+    }
+}
+
+void TapeDeckVstAudioProcessor::updateLufs (const juce::AudioBuffer<float>& buf, int n)
+{
+    const int chs = juce::jmin (2, buf.getNumChannels());
+    for (int i = 0; i < n; ++i)
+    {
+        double e = 0.0;
+        for (int c = 0; c < chs; ++c)
+        {
+            const double x = buf.getSample (c, i);
+            const double y = kSt2[c].process (kSt1[c].process (x));
+            e += y * y;
+        }
+        lufsAcc += e;
+        lufsWin += 1.0;
+    }
+    // 400 ms vindu (absolutt gate -70 LUFS, som BS.1770)
+    if (lufsWin >= 0.4 * procSampleRate)
+    {
+        const double ms = lufsAcc / lufsWin; // per kanal summeres allerede i e
+        const double lufs = -0.691 + 10.0 * std::log10 (juce::jmax (1e-12, ms));
+        lufsOut.store ((float) (lufs <= -70.0 ? -200.0f : lufs));
+        lufsAcc = 0.0;
+        lufsWin = 0.0;
+    }
 }
 
 float TapeDeckVstAudioProcessor::param (const juce::String& id) const noexcept
@@ -97,6 +165,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout TapeDeckVstAudioProcessor::m
         }
 
     addB ("poly",     "POLY (up to 4 notes -> 4 decks)", false);
+    addB ("hq_sat",   "HQ saturation (2x oversampled tape model)", true);
+    addF ("xtalk",    "Crosstalk between tape decks (0..2, 1.0 = normal tape bleed)", 0.0f, 2.0f, 0.25f, 0.01f);
+    addF ("tone",     "Tape tone - HF rolloff on master (0 = flat, 1 = dark tape)",  0.0f, 1.0f, 0.0f, 0.01f);
+    addF ("width",    "Master stereo width (0 = mono, 1 = normal, 1.5 = wide)",      0.0f, 1.5f, 1.0f, 0.01f);
+    addF ("hum",      "Mains hum level on master (50 Hz + harmonics)",                 0.0f, 1.0f, 0.0f, 0.01f);
     addF ("mgain",    "Master gain (dB)",  -60.0f, 12.0f, 0.0f, 0.5f);
     addB ("lim_on",   "Master limiter on",   true);
     addF ("lim_thr",  "Limiter threshold (dB)", -24.0f, 0.0f, -1.0f, 0.5f);
@@ -122,6 +195,7 @@ TapeDeckVstAudioProcessor::TapeDeckVstAudioProcessor()
                             .withOutput ("Out", juce::AudioChannelSet::stereo(), true)),
       apvts (std::make_unique<juce::AudioProcessorValueTreeState> (*this, nullptr, "PARAMS", makeLayout()))
 {
+    factoryState = apvts->copyState(); // "Init"-preset = fabrikk-default
 }
 
 TapeDeckVstAudioProcessor::~TapeDeckVstAudioProcessor() = default;
@@ -150,6 +224,12 @@ void TapeDeckVstAudioProcessor::prepareToPlay (double sr, int maxBlock)
     }
     limiter.prepare (sr, maxBlock);
     mcomp.setSampleRate (sr);
+    procSampleRate = sr;
+    designKWeight (sr);
+    lufsAcc = lufsWin = 0.0;
+    lufsOut.store (-200.0f);
+    toneLp1_[0] = toneLp1_[1] = toneLp2_[0] = toneLp2_[1] = 0.0;
+    humPh_ = 0.0;
 
     inBuf.setSize (2, maxBlock);
     inBuf.clear();
@@ -178,6 +258,33 @@ void TapeDeckVstAudioProcessor::eraseDeck (int deck)
 {
     if (deck >= 0 && deck < kNumDecks)
         decks[(size_t) deck].clear();
+}
+
+bool TapeDeckVstAudioProcessor::bounceDeck (int deck, const juce::File& file)
+{
+    if (deck < 0 || deck >= kNumDecks)
+        return false;
+    auto& d = decks[(size_t) deck];
+    std::vector<float> data;
+    const int n = d.copyLoopRegion (data);
+    if (n < 1)
+        return false;
+
+    juce::AudioSampleBuffer buf (1, n);
+    std::memcpy (buf.getWritePointer (0), data.data(), (size_t) n * sizeof (float));
+
+    juce::WavAudioFormat wav;
+    if (auto os = std::make_unique<juce::FileOutputStream> (file))
+    {
+        if (auto* w = wav.createWriterFor (os.release(), d.getSampleRate(), 1, 16,
+                                            juce::StringPairArray(), 0))
+        {
+            const bool ok = w->writeFromAudioSampleBuffer (buf, 0, n);
+            delete w;
+            return ok;
+        }
+    }
+    return false;
 }
 
 bool TapeDeckVstAudioProcessor::copyScope (float* dstL, float* dstR, int& w)
@@ -250,6 +357,7 @@ void TapeDeckVstAudioProcessor::applyDeckParams (int i, double hostLoopSec, doub
     d.setWorn (param (p + "worn"));
     d.setEat (param (p + "eat"));
     d.setSaturation (param (p + "sat"));
+    d.setHqSat (paramBool ("hq_sat"));
     d.setReverse (paramBool (p + "rev"));
 
     const bool rec = paramBool (p + "rec");
@@ -385,6 +493,19 @@ void TapeDeckVstAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
                     buf.addFrom (c, 0, prevDeckCh[(size_t) j], c, 0, n, g);
         }
 
+        // CROSSTALK ved REC: nabospor lekker litt inn i opptaket (fysisk bånd-bleed)
+        {
+            const float xt = param ("xtalk") * 0.015f; // 1.0 = ca -36 dB
+            if (xt > 0.0f)
+                for (int j = 0; j < kNumDecks; ++j)
+                {
+                    if (j == i)
+                        continue;
+                    for (int c = 0; c < 2; ++c)
+                        buf.addFrom (c, 0, prevDeckCh[(size_t) j], c, 0, n, xt);
+                }
+        }
+
         if (recCache[(size_t) i])
         {
             decks[(size_t) i].process (buf, 0, n);        // REC: monitor ut i samme buffer
@@ -399,10 +520,23 @@ void TapeDeckVstAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
             decks[(size_t) i].process (out, 0, n);         // avspilling av båndsløyfen
         }
 
+        // CROSSTALK ved avspilling: lesehodet plukker opp nabospor litt (etter båndet, før Neve)
+        {
+            const float xt = param ("xtalk") * 0.015f;
+            if (xt > 0.0f)
+                for (int j = 0; j < kNumDecks; ++j)
+                {
+                    if (j == i)
+                        continue;
+                    for (int c = 0; c < 2; ++c)
+                        deckCh[(size_t) i].addFrom (c, 0, prevDeckCh[(size_t) j], c, 0, n, xt);
+                }
+        }
+
         neve[(size_t) i].process (deckCh[(size_t) i], 0, n); // Neve-kanal etter båndet
 
-        // deck OUT-fader (post-Neve, før matrisen)
-        const float og = param (deckPrefix (i) + "outfader");
+        // deck OUT-fader (post-Neve, før matrisen) — dB-taper: posisjon 0..1 -> -inf..0 dB
+        const float og = faderGainDb (param (deckPrefix (i) + "outfader"));
         if (og != 1.0f)
         {
             deckCh[(size_t) i].applyGain (0, 0, n, og);
@@ -433,7 +567,7 @@ void TapeDeckVstAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         {
             // mikser per deck: fase (Ø) + volum + constant-power pan på master-bussen
             const float pol = paramBool (deckPrefix (j) + "phase") ? -1.0f : 1.0f;
-            float gl = g * param (deckPrefix (j) + "vol") * pol;
+            float gl = g * faderGainDb (param (deckPrefix (j) + "vol")) * pol; // dB-taper
             float gr = gl;
             if (stereoOut)
             {
@@ -505,6 +639,54 @@ void TapeDeckVstAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         limiter.process (masterBuf, 0, n);
     }
 
+    // --- master-karakter (etter limiter, før målere): WIDTH (mid/side), TONE (HF-kutt), HUM (50 Hz brum) ---
+    {
+        const float width = param ("width");
+        if (width != 1.0f && masterBuf.getNumChannels() > 1)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const float l = masterBuf.getSample (0, i), r = masterBuf.getSample (1, i);
+                const float m = 0.5f * (l + r), s = 0.5f * (l - r);
+                masterBuf.setSample (0, i, m + s * width);
+                masterBuf.setSample (1, i, m - s * width);
+            }
+        }
+        const float tone = param ("tone");
+        if (tone > 0.0f)
+        {
+            // 2-polet lavpass, cutoff ~20 kHz -> ~3 kHz ved tone=1
+            const double cut = juce::jmax (3000.0, 20000.0 * std::pow (0.15, (double) tone));
+            const double a = 1.0 - std::exp (-2.0 * juce::MathConstants<double>::pi * cut / getSampleRate());
+            const int chs = juce::jmin (2, masterBuf.getNumChannels());
+            for (int c = 0; c < chs; ++c)
+                for (int i = 0; i < n; ++i)
+                {
+                    const double x = masterBuf.getSample (c, i);
+                    toneLp1_[c] += a * (x - toneLp1_[c]);
+                    toneLp2_[c] += a * (toneLp1_[c] - toneLp2_[c]);
+                    masterBuf.setSample (c, i, (float) toneLp2_[c]);
+                }
+        }
+        const float hum = param ("hum");
+        if (hum > 0.0f)
+        {
+            const double sr = getSampleRate();
+            const double amp = hum * 0.012;
+            for (int i = 0; i < n; ++i)
+            {
+                humPh_ += juce::MathConstants<double>::twoPi * 50.0 / sr;
+                if (humPh_ > juce::MathConstants<double>::twoPi)
+                    humPh_ -= juce::MathConstants<double>::twoPi;
+                const double h = amp * (std::sin (humPh_)
+                                        + 0.5 * std::sin (2.0 * humPh_)
+                                        + 0.25 * std::sin (3.0 * humPh_));
+                for (int c = 0; c < masterBuf.getNumChannels(); ++c)
+                    masterBuf.setSample (c, i, masterBuf.getSample (c, i) + (float) h);
+            }
+        }
+    }
+
     // goniometer: dekimer L/R (hver 4. sample) inn i ringbuffer — ikke-blokkerende
     if (scopeLock.tryEnter())
     {
@@ -527,6 +709,7 @@ void TapeDeckVstAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     const float peak = juce::jmax (peakL, peakR);
     masterPeakDbL.store (peakL > 0.0f ? 20.0f * std::log10 (peakL) : -200.0f);
     masterPeakDbR.store (peakR > 0.0f ? 20.0f * std::log10 (peakR) : -200.0f);
+    updateLufs (masterBuf, n); // LUFS på master-ut (etter limiter)
     masterPeakDb.store (peak > 0.0f ? 20.0f * std::log10 (peak) : -200.0f);
     if (peak >= 1.0f)
         masterClip.store (true);

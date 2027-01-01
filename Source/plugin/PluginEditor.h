@@ -27,6 +27,11 @@ public:
     void resized() override;
     void timerCallback() override;
 
+    // innholdet ligger i `content` med fast design-størrelse (designW x designH);
+    // editoren er resizable og skalerer content med en transform (zoom, aspect-låst)
+    void paintContent (juce::Graphics&, juce::Rectangle<int> area);
+    void layoutContent (juce::Rectangle<int> area);
+
     juce::Slider& addRotary (juce::Component& parent, const juce::String& id,
                              const juce::String& label);
     juce::Button& addToggle (juce::Component& parent, const juce::String& id,
@@ -35,18 +40,47 @@ public:
     juce::Button& addSymbol (juce::Component& parent, int sym, const juce::String& text,
                              const juce::String& paramId, const juce::String& tooltip);
 
+    void registerDrag (juce::Slider& s, const juce::String& id); // verdi-boble mens man drar
+
     TapeDeckVstAudioProcessor& proc;
 
+    static constexpr int designW = 1040;
+    int designH = 728;
+
 private:
+    // presets
+    juce::File presetDir() const;
+    void refreshPresetList();
+    void loadPresetId (int id);
+    void savePreset();
+    void deletePreset();
+    juce::ComboBox presetBox;
+    juce::TextButton presetSaveB { "SAVE" }, presetDelB { "DEL" };
+    juce::Label presetL { {}, "PRESET" };
+    juce::ValueTree defaultState;
+    std::vector<juce::File> presetFiles;
+
+    // verdi-boble mens man drar en slider
+    void updateBubble();
+    juce::Label dragBubble { {}, "" };
+    std::vector<std::pair<juce::Slider*, juce::String>> dragSliders;
+    juce::Slider* dragging = nullptr;
+
+    std::unique_ptr<juce::Component> content; // wrapper som skaleres ved zoom
+    bool constraining = false;
+
     class DeckStrip;
     class MatrixPanel;
     class MeterPanel;
     class MixerPanel;
+    class SettingsPanel;
 
     std::unique_ptr<PluginLookAndFeel> laf;
     std::unique_ptr<MatrixPanel> matrix;
     std::unique_ptr<MeterPanel> meterPanel;
     std::unique_ptr<MixerPanel> mixerPanel;
+    std::unique_ptr<SettingsPanel> settingsPanel;
+    juce::TextButton settingsB { "SET" };
     std::unique_ptr<CompGraph> compGraph;
     std::array<std::unique_ptr<DeckStrip>, (size_t) TapeDeckVstAudioProcessor::kNumDecks> strips;
 

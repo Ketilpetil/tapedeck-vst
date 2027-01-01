@@ -67,10 +67,24 @@ public:
     static juce::String colName (int col);
     float param (const juce::String& id) const noexcept;
     bool paramBool (const juce::String& id) const noexcept { return param (id) > 0.5f; }
+    // dB-taper for fader-parametre (0..1 posisjon -> gain): 0 = -inf, 1.0 = 0 dB (unity)
+    static float faderGainDb (float pos) noexcept
+    {
+        return pos <= 0.0001f ? 0.0f
+                               : juce::Decibels::decibelsToGain (-60.0f + 60.0f * juce::jlimit (0.0f, 1.0f, pos));
+    }
 
     void eraseDeck (int deck); // VISK-knapp
+    // BOUNCE: skriv loop-regionen [start, stopp) av decket til en WAV-fil (mono, 16-bit).
+    // Returnerer false hvis decket ikke har tape. Kjøres fra GUI-tråden.
+    bool bounceDeck (int deck, const juce::File& file);
+
+    // NB latency: ekstern latency er 0 (default — IN -> deck -> OUT går samme blokk).
+    // Deck-til-deck-ruting går internt via prevDeckCh med én blokk forsinkelse,
+    // bevisst for feedback-sikkerhet; det påvirker ikke ekstern timing.
 
     std::unique_ptr<juce::AudioProcessorValueTreeState> apvts;
+    juce::ValueTree factoryState; // tatt rett etter parameter-oppsett = "Init"-preset
 
     std::array<TapeDeck, (size_t) kNumDecks> decks;
     std::array<Neve1073, (size_t) kNumDecks> neve;
@@ -89,6 +103,25 @@ public:
     std::atomic<bool> masterClip { false };        // latches ved >= 0 dBFS; GUI leser+clearer
     std::atomic<float> compGrDb { 0.0f };
     std::atomic<float> limGrDb { 0.0f };
+    std::atomic<float> lufsOut { -200.0f }; // K-veid LUFS (BS.1770) på master-ut, 400 ms vindu
+
+    // K-veinings-state (audio-tråd) — to biquads per kanal, koeffisienter fra analog prototype ved fs
+    struct KBiquad { double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+                     double process (double x) noexcept
+                     {
+                         const double y = b0 * x + z1;
+                         z1 = b1 * x - a1 * y + z2;
+                         z2 = b2 * x - a2 * y;
+                         return y;
+                     } };
+    KBiquad kSt1[2], kSt2[2]; // [ch] — stage 1 (high shelf) + stage 2 (RLB highpass)
+    double lufsAcc = 0.0, lufsWin = 0.0; // sum av K-veide kvadrater + vindusstørrelse (samples)
+    double procSampleRate = 48000.0;
+    // master-karakter-state (audio-tråd): TONE lavpass + HUM oscillator
+    double toneLp1_[2] { 0.0, 0.0 }, toneLp2_[2] { 0.0, 0.0 };
+    double humPh_ = 0.0;
+    void designKWeight (double fs);    // beregner biquad-koeffisienter (kalles fra prepareToPlay)
+    void updateLufs (const juce::AudioBuffer<float>& buf, int n); // kalles etter limiter
 
     // MIDI-tilstand
     std::vector<int> heldNotes; // sortert stigende

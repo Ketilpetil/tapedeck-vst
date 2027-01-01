@@ -139,12 +139,43 @@ void TapeDeck::clear()
     rpPrev_ = 0.0;
     xf_ = 0;
     overdub_ = false;
+    aa1_ = aa2_ = bump_ = 0.0;
+    satLp_ = hys_ = satPrev_ = dcX_ = dcY_ = 0.0;
+    jaM_ = jaH_ = satLpPrev_ = 0.0;
+    scrapeF_ = 120.0;
+    scrapeAmp_ = 0.0;
 }
 
 double TapeDeck::tapePosition() const noexcept
 {
     const juce::ScopedLock sl (lock);
     return loop.empty() ? 0.0 : readPos / (double) loop.size();
+}
+
+int TapeDeck::copyLoopRegion (std::vector<float>& out) noexcept
+{
+    const juce::ScopedLock sl (lock);
+    if (loop.empty() || spanLen < 1.0)
+        return 0;
+    const double base = spanLen;
+    double s0 = startFrac_.load() * base;
+    double s1 = stopFrac_.load() * base;
+    if (s1 - s0 < 1.0)
+        s1 = s0 + 1.0;
+    const int n = (int) (s1 - s0);
+    if (n < 1)
+        return 0;
+    out.resize ((size_t) n);
+    const int len = (int) loop.size();
+    for (int i = 0; i < n; ++i)
+    {
+        const double pos = s0 + i;
+        const int ri = ((int) pos) % len;
+        const int ri1 = (ri + 1) % len;
+        const double fr = pos - (double) (int) pos;
+        out[(size_t) i] = loop[(size_t) ri] * (float) (1.0 - fr) + loop[(size_t) ri1] * (float) fr;
+    }
+    return n;
 }
 
 void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numSamples)
@@ -193,10 +224,21 @@ void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numS
         const double glideTarget = (! rec && eatLeft > 0) ? eatGlideT_ : 1.0;
         eatGlide_ += (glideTarget - eatGlide_) * 0.01;
 
-        // wow (0.8 Hz) + flutter (30 Hz) modulerer båndhastigheten
+        // wow + flutter modulerer båndhastigheten — mer organisk enn én fast LFO:
+        // hovedsvingning 0.8 Hz + sakte driv 0.15 Hz + 30 Hz flutter + tilfeldig
+        // "scrape flutter" (høyfrekvent, skiftende frekvens/amplitude). Alt skaleres
+        // med fl, så fl=0 gir eksakt 1.0 (bit-true ved av).
         lfoT += 1.0 / sampleRate;
-        const double mod = 1.0 + fl * (0.03 * std::sin (2.0 * M_PI * 0.8 * lfoT)
-                                       + 0.008 * std::sin (2.0 * M_PI * 30.0 * lfoT));
+        if (rnd.nextDouble() < 0.001) // ny scrape-burst
+        {
+            scrapeF_ = 90.0 + rnd.nextDouble() * 160.0;
+            scrapeAmp_ = 0.003 + rnd.nextDouble() * 0.005;
+        }
+        const double scrape = scrapeAmp_ * std::sin (2.0 * M_PI * scrapeF_ * lfoT);
+        const double mod = 1.0 + fl * (0.030 * std::sin (2.0 * M_PI * 0.8 * lfoT)
+                                       + 0.012 * std::sin (2.0 * M_PI * 0.15 * lfoT + 1.7)
+                                       + 0.008 * std::sin (2.0 * M_PI * 30.0 * lfoT)
+                                       + scrape);
         double adv = sp * mod;
         if (reverse_.load() && ! rec)
             adv = -adv; // REVERSE: båndet løper baklengs ved avspilling
@@ -206,13 +248,70 @@ void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numS
         const int wi = (int) writePos % len;
         if (rec)
         {
-            // båndmetning ved opptak: drive inn i tanh + litt bias (gir myke
-            // 2./3.-harmoniske — "tape compression"/glue, eksperimenterbart)
+            // Båndmodell ved REC-metning:
+            //  1) HF self-erasure — lavpass før metning som strammes med drive
+            //  2) Jiles-Atherton hysterese (samme modell som ChowTapeModel bruker,
+            //     normaliserte parametre) — båndet får ekte "minne"/hysterese
+            //  3) lett bias (asymmetri → 2./3.-harmoniske)
+            //  4) DC-block etter bias
+            //  5) valgfritt HQ: 2x oversamplet ulineæritet (halverer aliasing)
             if (sat > 0.0)
             {
-                const float drive = 1.0f + (float) sat * 14.0f;
-                const float bias = (float) sat * 0.35f;
-                loop[(size_t) wi] = std::tanh (in * drive + bias) / (1.0f + (float) sat * 0.55f);
+                const double cut = jmax (4000.0, 20000.0 - sat * 16000.0);
+                const double a = 1.0 - std::exp (-2.0 * M_PI * cut / sampleRate);
+                satLp_ += a * ((double) in - satLp_);
+                const double drive = 1.0 + sat * 14.0;
+                const double bias  = sat * 0.30;
+
+                // Jiles-Atherton, ett steg: H -> M (tilstand i jaM_/jaH_)
+                auto jaStep = [this] (double H)
+                {
+                    constexpr double ms = 1.0, a = 1.5, alpha = 0.4, k = 0.3, c = 0.2;
+                    auto langevin = [] (double x) // L(x) = coth(x) - 1/x
+                    {
+                        return std::fabs (x) < 1e-4 ? x / 3.0
+                                                    : 1.0 / std::tanh (x) - 1.0 / x;
+                    };
+                    const double dH = H - jaH_;
+                    const double delta = dH >= 0.0 ? 1.0 : -1.0;
+                    const double x = (H + alpha * jaM_) / a;
+                    const double man = ms * langevin (x); // anhysteretisk magnetisering
+                    // dMan/dH (for den reversible komponenten, faktor c)
+                    const double lprime = std::fabs (x) < 1e-3
+                        ? 1.0 / 3.0 - x * x / 15.0
+                        : 1.0 / (x * x) - 1.0 / (std::sinh (x) * std::sinh (x));
+                    const double dMan = ms * lprime / a;
+                    double denom = k * delta - alpha * (man - jaM_);
+                    if (std::fabs (denom) < 1e-6)
+                        denom = denom >= 0.0 ? 1e-6 : -1e-6;
+                    const double dMirr = (man - jaM_) / denom;
+                    const double dMdH = c * dMan + (1.0 - c) * dMirr;
+                    double m = jaM_ + dMdH * dH;
+                    m = jlimit (-ms * 1.02, ms * 1.02, m);
+                    jaM_ = m;
+                    jaH_ = H;
+                    return m;
+                };
+
+                const double H = drive * satLp_ + bias;
+                double w;
+                if (hq_.load())
+                {
+                    // 2x oversampling: evaluer ulineæriteten også på midtpunktet
+                    // mellom forrige og nåværende sample, gjennomsnitt resultatet
+                    const double savedM = jaM_, savedH = jaH_;
+                    const double w1 = jaStep (H);
+                    jaM_ = savedM; jaH_ = savedH;      // rewind
+                    const double w2 = jaStep (0.5 * (H + drive * satLpPrev_ + bias));
+                    w = 0.5 * (w1 + w2);                   // state nå = etter siste subsample
+                }
+                else
+                    w = jaStep (H);
+
+                satLpPrev_ = satLp_;
+                dcY_ = w - dcX_ + 0.995 * dcY_;
+                dcX_ = w;
+                loop[(size_t) wi] = (float) (dcY_ / (1.0 + sat * 0.55));
             }
             else
                 loop[(size_t) wi] = in;
@@ -270,6 +369,22 @@ void TapeDeck::process (juce::AudioBuffer<float>& buf, int startSample, int numS
             y = t * yc + (1.0 - t) * y;
             rpCont_ += adv;
             --xf_;
+        }
+
+        if (tapeLive)
+        {
+            // head bump: ekte båndløper har lett LF-boost (~70 Hz) fra lesehodet
+            const double ab = 1.0 - std::exp (-2.0 * M_PI * 70.0 / sampleRate);
+            bump_ += ab * (y - bump_);
+            y += 0.08 * bump_;
+            // anti-aliasing ved varispeed: når båndet går RASKERE enn 1x strekkes
+            // spekteret — alt over Nyquist/speed folder tilbake. 2-polet lavpass
+            // følger speed, så pitch ned får ikke aliasing heller.
+            const double cut = jlimit (1500.0, 20000.0, 0.45 * sampleRate / jmax (0.25, sp));
+            const double aa = 1.0 - std::exp (-2.0 * M_PI * cut / sampleRate);
+            aa1_ += aa * (y - aa1_);
+            aa2_ += aa * (aa1_ - aa2_);
+            y = aa2_;
         }
 
         // slitt bånd: metning + støy + dropouts

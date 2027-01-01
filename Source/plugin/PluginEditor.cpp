@@ -39,6 +39,41 @@ void drawReel (juce::Graphics& g, float cx, float cy, float r, float angle)
 } // namespace
 
 //==============================================================================
+// MenuSlider — slider med høyrelikk-meny ("Reset to default"). Pro-UI-forventning.
+//==============================================================================
+class MenuSlider : public juce::Slider
+{
+public:
+    using juce::Slider::Slider;
+    juce::RangedAudioParameter* param = nullptr;
+
+    void showParamMenu()
+    {
+        if (param == nullptr)
+            return;
+        juce::PopupMenu m;
+        m.addItem (1, "Reset to default (" + juce::String (param->getDefaultValue(), 2) + ")");
+        m.showMenuAsync (juce::PopupMenu::Options()
+                             .withTargetComponent (this)
+                             .withMinimumWidth (200),
+                         [this] (int r) {
+                             if (r == 1)
+                                 setValue (param->getDefaultValue(), juce::sendNotificationSync);
+                         });
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu())
+        {
+            showParamMenu();
+            return;
+        }
+        juce::Slider::mouseDown (e);
+    }
+};
+
+//==============================================================================
 // Knob — rotary (L&F tegner metallknott) + monospace-etikett under.
 //==============================================================================
 class Knob : public juce::Component
@@ -49,6 +84,7 @@ public:
     {
         addAndMakeVisible (slider);
         auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id));
+        slider.param = p;
         attachment = std::make_unique<juce::SliderParameterAttachment> (*p, slider);
         if (label.isNotEmpty())
         {
@@ -85,7 +121,7 @@ public:
         slider.setBounds (r.reduced (1));
     }
 
-    juce::Slider slider;
+    MenuSlider slider;
 
 private:
     void updateVal()
@@ -187,14 +223,26 @@ public:
         : juce::Slider (juce::Slider::LinearVertical, juce::Slider::NoTextBox)
     {
         auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id));
+        param = p;
         attachment = std::make_unique<juce::SliderParameterAttachment> (*p, *this);
         setTooltip (id + " - click to connect/disconnect (full level)");
     }
 
     // Av/på i GUI: klikk toggler mellom 0 og 1 (ikke drag-nivå). Verts-automatisering
     // kan fortsatt skrive vilkårlige gain-verdier 0..1; da vises jacken som på ved > 0.5.
-    void mouseDown (const juce::MouseEvent&) override
+    void mouseDown (const juce::MouseEvent& e) override
     {
+        if (e.mods.isPopupMenu()) // høyrelikk = reset-meny, ikke toggle
+        {
+            if (param != nullptr)
+            {
+                juce::PopupMenu m;
+                m.addItem (1, "Disconnect (reset to 0)");
+                m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this),
+                                 [this] (int r) { if (r == 1) setValue (0.0, juce::sendNotificationSync); });
+            }
+            return;
+        }
         setValue (getValue() > 0.5 ? 0.0 : 1.0, juce::sendNotificationSync);
     }
     void mouseDrag (const juce::MouseEvent&) override {}
@@ -222,6 +270,7 @@ public:
     }
 
 private:
+    juce::RangedAudioParameter* param = nullptr;
     std::unique_ptr<juce::SliderParameterAttachment> attachment;
 };
 
@@ -243,6 +292,17 @@ public:
 
     void mouseDown (const juce::MouseEvent& e) override
     {
+        if (e.mods.isPopupMenu()) // høyrelikk = reset-meny
+        {
+            if (param != nullptr)
+            {
+                juce::PopupMenu m;
+                m.addItem (1, "Reset to default (" + juce::String (param->getDefaultValue(), 2) + ")");
+                m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMinimumWidth (200),
+                                 [this] (int r) { if (r == 1) setValue (param->getDefaultValue(), juce::sendNotificationSync); });
+            }
+            return;
+        }
         dragStartX = (double) e.getPosition().getX();
         dragStartY = (double) e.getPosition().getY();
         dragStartValue = getValue();
@@ -271,6 +331,8 @@ public:
             setValue (defaultValue, juce::sendNotificationSync); // dobbeltklikk = reset
     }
 
+    juce::RangedAudioParameter* param = nullptr; // for høyrelikk-meny
+public:
 private:
     bool horizontal;
     double dragStartX = 0.0, dragStartY = 0.0, dragStartValue = 0.0, defaultValue = 0.0;
@@ -291,6 +353,7 @@ public:
         if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id)))
         {
             slider.setDefaultValue (p->getDefaultValue());
+            slider.param = p;
             attachment = std::make_unique<juce::SliderParameterAttachment> (*p, slider);
         }
         slider.setTooltip (id);
@@ -299,7 +362,7 @@ public:
 
         topL.setText (label, juce::dontSendNotification);
         topL.setJustificationType (juce::Justification::centred);
-        topL.setColour (juce::Label::textColourId, theme::text);
+        topL.setColour (juce::Label::textColourId, theme::textDim); // nedtonet: skiller seg fra knott-etiketter over
         topL.setFont (monoFont (9.0f, true));
         addAndMakeVisible (topL);
 
@@ -332,9 +395,9 @@ public:
     {
         const double v = slider.getValue();
         juce::String t;
-        if (pid.endsWith ("outfader"))
+        if (pid.endsWith ("outfader") || pid.endsWith ("_vol")) // dB-taperede fader-posisjoner
             t = v <= 0.001 ? juce::String ("-inf")
-                            : juce::String (juce::Decibels::gainToDecibels ((float) v), 1) + " dB";
+                           : juce::String (-60.0 + 60.0 * v, 1) + " dB";
         else
             t = juce::String (v, 2);
         if (botL.getText() != t)
@@ -381,6 +444,33 @@ public:
 
         editor.addToggle (*this, pf + "rev",  "REV",  theme::amber)
               .setTooltip ("REV - play the tape backwards");
+
+        // BOUNCE: lagre loop-regionen [START, STOP) til WAV-fil (bor i topp-raden, ved TAPE s)
+        auto wavB = std::make_unique<juce::TextButton> ("WAV");
+        wavB->setWantsKeyboardFocus (false);
+        wavB->setColour (juce::TextButton::buttonColourId, theme::panelAlt);
+        wavB->setColour (juce::TextButton::textColourOffId, theme::text);
+        wavB->setTooltip ("BOUNCE - save this deck's loop (the START..STOP region) to a WAV file");
+        wavB->onClick = [this] {
+            auto* fc = new juce::FileChooser ("Bounce loop to WAV",
+                                              juce::File::getSpecialLocation (juce::File::userDocumentsDirectory),
+                                              "*.wav");
+            fc->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+                             [this, fc] (const juce::FileChooser& c) {
+                                 const auto f = c.getResult().withFileExtension ("wav");
+                                 delete fc;
+                                 if (f == juce::File())
+                                     return; // avbrutt
+                                 if (proc.bounceDeck (idx, f))
+                                     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Bounce",
+                                                                             "WAV written:\n" + f.getFullPathName());
+                                 else
+                                     juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Bounce",
+                                                                             "No tape on this deck yet - record a loop first.");
+                             });
+        };
+        addAndMakeVisible (*wavB);
+        ownedBtns.push_back (std::move (wavB));
         // NB: MIDI-pitch-knapp (pf+"midi") og ROOT-knott er fjernet fra GUI, men
         // paramene ligger fortsatt i koden (se PluginProcessor) — fikses senere.
 
@@ -430,6 +520,7 @@ public:
         {
             auto f = std::make_unique<DeckFader> (*proc.apvts, pf + faderIds[q], faderLbl[q]);
             f->slider.setTooltip (faderTip[q]);
+            editor.registerDrag (f->slider, pf + faderIds[q]);
             deckFaders.push_back (f.get());
             addAndMakeVisible (*f);
             ownedDeckFaders.push_back (std::move (f));
@@ -447,7 +538,7 @@ public:
     void tick() // kalles fra editor-timer
     {
         auto& d = proc.decks[(size_t) idx];
-        if (d.isRecording() || d.hasTape())
+        if ((d.isRecording() || d.hasTape()) && d.playing()) // reels følger speed, står ved STOP
             reelAngle += d.speed() * 0.12;
         double ph = 0.0;
         waveOk = d.getWaveform (wave, 256, ph); // read-only bølgeform av loopen
@@ -623,6 +714,11 @@ public:
         g.setFont (monoFont (7.5f, true));
         g.setColour (textDim);
         g.drawText ("PREAMP 1073/1081", r.getX() + 8, gapY, 120, gapH, juce::Justification::centredLeft);
+
+        // skillelinje mellom preamp-rad og fader-rad, så de to etikett-radene ikke kolliderer
+        const int divY = gapY + gapH + neveH - 3;
+        g.setColour (line.withAlpha (0.5f));
+        g.drawLine ((float) r.getX() + 6, (float) divY, (float) r.getRight() - 6, (float) divY, 1.0f);
     }
 
     void resized() override
@@ -630,34 +726,41 @@ public:
         auto r = getLocalBounds().reduced (6);
 
         auto top = r.removeFromTop (topH);
-        // båndlengde-knott øverst høyre
+        // båndlengde-knott øverst høyre — samme størrelse som kontroll-knottene
         for (auto& c : getChildren())
             if (auto* k = dynamic_cast<Knob*> (c))
                 if (k->slider.getTooltip().startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + "loop"))
-                    k->setBounds (top.removeFromRight (52).reduced (0, 2));
+                    k->setBounds (top.removeFromRight (58).reduced (0, 2));
+        // WAV (bounce)-knapp i topp-raden, rett før båndlengde-knotten
+        for (auto& c : getChildren())
+            if (auto* b = dynamic_cast<juce::TextButton*> (c))
+                b->setBounds (top.getRight() - 46, top.getY() + 2, 42, topH - 4);
 
         r.removeFromTop (reelH + lcdH + ioH); // spolehjul/LCD/INN-UT tegnes i paint
 
         // rad 1: kontroll — knapper (REC ERASE LIVE REV) + PITCH + START/STOP-knotter
         auto btnRow = r.removeFromTop (btnRowH);
         r.removeFromTop (gapH); // tom rad (PREAMP-tittel tegnes i paint)
-        const int bw = 30, sw = 56;
+        const int bw = 30;
         const int bh = juce::jmin (42, btnRow.getHeight() - 4);
         const int by = btnRow.getY() + (btnRow.getHeight() - bh) / 2;
         int btnX = btnRow.getX();
         for (auto& c : getChildren())
             if (auto* b = dynamic_cast<juce::Button*> (c))
             {
+                if (dynamic_cast<juce::TextButton*> (b) != nullptr)
+                    continue; // WAV-knappen bor i topp-raden, ikke i kontroll-raden
                 b->setBounds (btnX, by, bw, bh);
                 btnX += bw + 3;
             }
-        const int lx = btnX + sw + 4;
+        // PITCH + START + STOP — alle like store (konsekvent visuelt vokabular)
+        const int kw = 58;
         const char* ctlIds[3] = { "speed", "lstart", "lstop" };
         for (int q = 0; q < 3; ++q)
             for (auto& c : getChildren())
                 if (auto* k = dynamic_cast<Knob*> (c))
                     if (k->slider.getTooltip().startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + ctlIds[q]))
-                        k->setBounds (q == 0 ? btnX : lx + (q - 1) * 52, btnRow.getY(), q == 0 ? sw : 52, btnRow.getHeight());
+                        k->setBounds (btnX + q * (kw + 4), btnRow.getY(), kw, btnRow.getHeight());
 
         // rad 2: preamp (5 knobs — ROOT er ute av GUI)
         auto neve = r.removeFromTop (neveH);
@@ -673,7 +776,8 @@ public:
                     || id.startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + "lstart")
                     || id.startsWith (TapeDeckVstAudioProcessor::deckPrefix (idx) + "lstop"))
                     continue; // båndlengde i topp-raden, pitch/start/stop i kontroll-raden
-                k->setBounds (neve.getX() + (n % neveCount) * nw, neve.getY(), nw, neve.getHeight());
+                // etiketten i knotten løftes 8 px opp slik at den ikke kolliderer med fader-etiketten under
+                k->setBounds (neve.getX() + (n % neveCount) * nw, neve.getY(), nw, neve.getHeight() - 8);
                 ++n;
             }
 
@@ -695,6 +799,7 @@ private:
     double wavePh = 0.0;    // playhead 0..1
     std::vector<DeckFader*> deckFaders;
     std::vector<std::unique_ptr<DeckFader>> ownedDeckFaders;
+    std::vector<std::unique_ptr<juce::Button>> ownedBtns;
 };
 
 //==============================================================================
@@ -719,15 +824,16 @@ public:
             }
     }
 
-    static constexpr int labelW = 36, headerH = 40, cell = 44;
+    static constexpr int labelW = 36, headerH = 40, cell = 48; // celle 48 px, jack 40 px -> 8 px gap
 
     void paint (juce::Graphics& g) override
     {
         using namespace theme;
         const auto r = getLocalBounds();
-        g.setColour (panel);
+        // eget panel: mørkere nyanse enn tape-seksjonene + tydelig ramme
+        g.setColour (panel.darker (0.12f));
         g.fillRect (r);
-        g.setColour (line);
+        g.setColour (line.brighter (0.4f));
         g.drawRect (r, 2);
         theme::drawScrews (g, r, line);
 
@@ -770,6 +876,21 @@ public:
             g.drawText (TapeDeckVstAudioProcessor::rowName (rw), 4, headerH + rw * cell + 2,
                         labelW - 8, cell - 4, juce::Justification::centredRight);
         }
+
+        // aktive ruter: tynn orange linje fra kilderad -> jack -> opp til målkolonnen
+        for (int rr = 0; rr < R; ++rr)
+            for (int cc = 0; cc < C; ++cc)
+            {
+                if (proc.param (TapeDeckVstAudioProcessor::mxId (rr, cc)) > 0.5f)
+                {
+                    const float jx = (float) (labelW + cc * cell) + cell * 0.5f;
+                    const float jy = (float) (headerH + rr * cell) + cell * 0.5f;
+                    g.setColour (amber.withAlpha (0.85f));
+                    g.drawLine ((float) labelW - 4.0f, jy, jx, jy, 1.5f);       // kilderad -> jack
+                    g.drawLine (jx, jy, jx, (float) headerH - 2.0f, 1.5f);     // jack -> kolonnehode
+                    g.fillEllipse (jx - 2.0f, jy - 2.0f, 4.0f, 4.0f);
+                }
+            }
     }
 
     void resized() override
@@ -778,7 +899,7 @@ public:
         constexpr int C = TapeDeckVstAudioProcessor::kMatrixCols;
         for (int r = 0; r < R; ++r)
             for (int c = 0; c < C; ++c)
-                cells[r * C + c]->setBounds (labelW + c * cell + 3, headerH + r * cell + 3, cell - 6, cell - 6);
+                cells[r * C + c]->setBounds (labelW + c * cell + 4, headerH + r * cell + 4, cell - 8, cell - 8);
     }
 
 private:
@@ -875,6 +996,13 @@ public:
         g.fillEllipse ((float) r.getRight() - 14.0f, 5.0f, 9.0f, 9.0f);
         if (! clip)
             g.drawEllipse ((float) r.getRight() - 14.0f, 5.0f, 9.0f, 9.0f, 1.0f);
+
+        // LUFS (K-veid BS.1770, 400 ms vindu) nederst til høyre
+        const float lufs = proc.lufsOut.load();
+        g.setFont (monoFont (8.0f, true));
+        g.setColour (lufs <= -199.0f ? textDim : text);
+        g.drawText (lufs <= -199.0f ? "-inf LUFS" : juce::String (lufs, 1) + " LUFS",
+                    r.getRight() - 92, r.getBottom() - 12, 88, 10, juce::Justification::centredRight);
 
         // OUT L/R (12 segmenter, -60..0 dBFS)
         drawMeter (g, juce::Rectangle<int> (10, top, 16, h), dbL, -60.0f, 0.0f, 12);
@@ -1040,6 +1168,7 @@ public:
             // horisontal VOL-fader per spor (label over, verdi under, meter over der igjen)
             auto f = std::make_unique<DeckFader> (*proc.apvts, pf + "vol", tn, true);
             f->slider.setTooltip ("Mixer VOL " + tn + " (post-matrix, MASTER bus only - does not affect deck-to-deck) - drag, Shift=fin, Ctrl/Cmd=finer, dbl-click=reset");
+            editor.registerDrag (f->slider, pf + "vol");
             volFaders.push_back (f.get());
             addAndMakeVisible (*f);
             ownedFaders.push_back (std::move (f));
@@ -1199,6 +1328,153 @@ private:
 };
 
 //==============================================================================
+// SettingsPanel — innstillinger (vises/skjules med SET-knappen i tittel-raden):
+// MIDI pitch per deck (root-note), POLY, HQ-metning. Parametrene ligger i DSP.
+//==============================================================================
+class TapeDeckVstEditor::SettingsPanel : public juce::Component
+{
+public:
+    explicit SettingsPanel (TapeDeckVstAudioProcessor& p) : proc (p) {}
+
+    void build()
+    {
+        title.setText ("SETTINGS", juce::dontSendNotification);
+        title.setColour (juce::Label::textColourId, theme::amber);
+        title.setFont (monoFont (10.0f, true));
+        addAndMakeVisible (title);
+
+        hint.setText ("MIDI pitch per deck: speed = 2^((note-root)/12) | root = note the tape is assumed to play at 1.00x",
+                      juce::dontSendNotification);
+        hint.setColour (juce::Label::textColourId, theme::textDim);
+        hint.setFont (monoFont (7.5f));
+        hint.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (hint);
+
+        auto mkToggle = [this] (const juce::String& id, const juce::String& text)
+        {
+            auto b = std::make_unique<juce::ToggleButton> (text);
+            b->setClickingTogglesState (true);
+            b->setTooltip (id + " - " + text);
+            b->setWantsKeyboardFocus (false);
+            if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter (id)))
+                btnAtts.push_back (std::make_unique<juce::ButtonParameterAttachment> (*p, *b));
+            addAndMakeVisible (*b);
+            toggles.push_back (b.get());
+            owned.push_back (std::move (b));
+        };
+        mkToggle ("poly", "POLY");
+        mkToggle ("hq_sat", "HQ SAT 2x");
+
+        for (int i = 0; i < TapeDeckVstAudioProcessor::kNumDecks; ++i)
+        {
+            const auto pf = TapeDeckVstAudioProcessor::deckPrefix (i);
+            auto lbl = std::make_unique<juce::Label> (juce::String(), "DECK " + juce::String (i + 1));
+            lbl->setColour (juce::Label::textColourId, theme::text);
+            lbl->setFont (monoFont (8.5f, true));
+            lbl->setJustificationType (juce::Justification::centredLeft);
+            addAndMakeVisible (*lbl);
+            labels.push_back (lbl.get());
+            owned.push_back (std::move (lbl));
+
+            mkToggle (pf + "midi", "MIDI");
+
+            auto cb = std::make_unique<juce::ComboBox>();
+            for (int n = 12; n <= 108; n += 12)
+                cb->addItem ("C" + juce::String (n / 12 - 1) + " (" + juce::String (n) + ")", n); // C1=24 osv.
+            cb->setTooltip (pf + "root - MIDI root note the tape is assumed to play at speed 1.00x");
+            auto* rp = dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter (pf + "root"));
+            rootParams.push_back (rp);
+            cb->onChange = [cbp = cb.get(), rp] {
+                if (rp != nullptr && cbp->getSelectedId() > 0)
+                {
+                    rp->beginChangeGesture();
+                    rp->setValueNotifyingHost (rp->convertTo0to1 ((float) cbp->getSelectedId()));
+                    rp->endChangeGesture();
+                }
+            };
+            addAndMakeVisible (*cb);
+            rootCombos.push_back (cb.get());
+            owned.push_back (std::move (cb));
+            syncRootCombo ((int) rootCombos.size() - 1);
+        }
+    }
+
+    void syncRootCombo (int i)
+    {
+        if (rootParams[(size_t) i] == nullptr)
+            return;
+        const int want = (int) std::lround (rootParams[(size_t) i]->convertFrom0to1 (
+            rootParams[(size_t) i]->getValue())); // MIDI-notenummer (24 = C1)
+        int best = 0, bestD = 1000;
+        for (int k = 0; k < rootCombos[(size_t) i]->getNumItems(); ++k)
+        {
+            const int d = std::abs (rootCombos[(size_t) i]->getItemId (k) - want);
+            if (d < bestD) { bestD = d; best = k; }
+        }
+        rootCombos[(size_t) i]->setSelectedItemIndex (best, juce::dontSendNotification);
+    }
+
+    void syncAll() { for (int i = 0; i < (int) rootCombos.size(); ++i) syncRootCombo (i); }
+
+    void paint (juce::Graphics& g) override
+    {
+        using namespace theme;
+        const auto r = getLocalBounds();
+        g.setColour (panel.darker (0.06f));
+        g.fillRect (r);
+        g.setColour (amber.withAlpha (0.7f));
+        g.drawRect (r, 2);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (10);
+        title.setBounds (r.removeFromTop (18));
+        auto g = r.removeFromTop (24);
+        if (toggles.size() >= 2)
+        {
+            toggles[0]->setBounds (g.getX(), g.getY(), 60, 20);        // POLY
+            toggles[1]->setBounds (g.getX() + 66, g.getY(), 90, 20);    // HQ SAT 2x
+        }
+        for (int i = 0; i < TapeDeckVstAudioProcessor::kNumDecks; ++i)
+        {
+            auto row = r.removeFromTop (26);
+            if (i < (int) labels.size())
+                labels[(size_t) i]->setBounds (row.getX(), row.getY(), 52, 22);
+            if (2 + i < (int) toggles.size())
+                toggles[(size_t) (2 + i)]->setBounds (row.getX() + 56, row.getY(), 56, 22); // MIDI
+            if (i < (int) rootCombos.size())
+                rootCombos[(size_t) i]->setBounds (row.getX() + 118, row.getY(), 100, 22);   // ROOT
+        }
+        hint.setBounds (r);
+    }
+
+private:
+    TapeDeckVstAudioProcessor& proc;
+    juce::Label title { {}, "SETTINGS" }, hint { {}, "" };
+    std::vector<juce::ToggleButton*> toggles;
+    std::vector<juce::Label*> labels;
+    std::vector<juce::ComboBox*> rootCombos;
+    std::vector<juce::RangedAudioParameter*> rootParams;
+    std::vector<std::unique_ptr<juce::Component>> owned;
+    std::vector<std::unique_ptr<juce::ButtonParameterAttachment>> btnAtts;
+};
+
+//==============================================================================
+// EditorContent — wrapper som alltid ligger på design-størrelse (designW x designH);
+// editoren skalerer denne med en transform når brukeren resizer (zoom).
+//==============================================================================
+class EditorContent : public juce::Component
+{
+public:
+    explicit EditorContent (TapeDeckVstEditor& e) : ed (e) {}
+    void paint (juce::Graphics& g) override { ed.paintContent (g, getLocalBounds()); }
+    void resized() override { ed.layoutContent (getLocalBounds()); }
+private:
+    TapeDeckVstEditor& ed;
+};
+
+//==============================================================================
 TapeDeckVstEditor::TapeDeckVstEditor (TapeDeckVstAudioProcessor& p)
     : juce::AudioProcessorEditor (&p), proc (p)
 {
@@ -1244,12 +1520,21 @@ TapeDeckVstEditor::TapeDeckVstEditor (TapeDeckVstAudioProcessor& p)
     addRotary (*this, "mc_ratio", "RATIO");
     addRotary (*this, "mc_knee", "KNEE");
     addRotary (*this, "mc_gain", "MAKE"); // makeup gain etter kompressor
+    // crosstalk mellom dekkene (0..2, 1.0 = normal bånd-bleed) — egen knott i venstre kolonne
+    addRotary (*this, "xtalk", "X-TALK")
+        .setTooltip ("xtalk - crosstalk: bleed between the 4 tape decks (record + playback). 1.0 = normal tape bleed, 2.0 = extreme");
+    addRotary (*this, "tone", "TONE")
+        .setTooltip ("tone - tape tone: HF rolloff on the master bus (0 = flat, 1 = dark tape)");
+    addRotary (*this, "width", "WIDTH")
+        .setTooltip ("width - master stereo width (0 = mono, 1 = normal, 1.5 = wide)");
+    addRotary (*this, "hum", "HUM")
+        .setTooltip ("hum - mains hum (50 Hz + harmonics) on the master bus, very low level");
     // value readouts på comp-knottene
     auto setKnobVal = [this] (const juce::String& id, std::function<juce::String (double)> f)
     {
         for (auto& k : ownedKnobs)
             if (auto* kn = dynamic_cast<Knob*> (k.get()))
-                if (kn->slider.getTooltip() == id)
+                if (kn->slider.getTooltip().startsWith (id)) // "id" eller "id - ..." (tooltip kan overskrives)
                 {
                     kn->setValueDisplay (std::move (f));
                     return;
@@ -1260,6 +1545,10 @@ TapeDeckVstEditor::TapeDeckVstEditor (TapeDeckVstAudioProcessor& p)
     setKnobVal ("mc_knee",  [] (double v) { return juce::String (v, 1) + " dB"; });
     setKnobVal ("mc_gain",  [] (double v) { return juce::String (v >= 0.0 ? "+" : "") + juce::String (v, 1) + " dB"; });
     setKnobVal ("mc_wet",   [] (double v) { return juce::String (v * 100.0, 0) + "%"; });
+    setKnobVal ("xtalk",    [] (double v) { return juce::String (v, 2) + "x"; });
+    setKnobVal ("tone",     [] (double v) { return juce::String (v * 100.0, 0) + "%"; });
+    setKnobVal ("width",    [] (double v) { return juce::String (v, 2) + "x"; });
+    setKnobVal ("hum",      [] (double v) { return juce::String (v * 100.0, 0) + "%"; });
 
     // grafisk overføringskurve for kompressoren
     compGraph = std::make_unique<CompGraph> (proc);
@@ -1282,7 +1571,80 @@ TapeDeckVstEditor::TapeDeckVstEditor (TapeDeckVstAudioProcessor& p)
         addAndMakeVisible (*strips[(size_t) i]);
     }
 
-    setSize (1040, 30 + 2 * DeckStrip::totalH + 32 + MixerPanel::height + 4); // 2x2 decks + mikser nederst
+    // --- presets (Init + brukerspesifikke fra bruker-mappen) ---
+    defaultState = proc.factoryState.isValid() ? proc.factoryState : proc.apvts->copyState();
+    presetL.setColour (juce::Label::textColourId, theme::amber);
+    presetL.setFont (monoFont (8.5f, true));
+    presetL.setJustificationType (juce::Justification::centredRight);
+    presetBox.setTextWhenNothingSelected ("Init");
+    presetBox.setTooltip ("Presets - Init = factory default; SAVE stores the current state, DEL removes the selected user preset");
+    presetSaveB.setTooltip ("Save current state as a user preset");
+    presetDelB.setTooltip ("Delete the selected user preset");
+    for (auto* b : { &presetSaveB, &presetDelB })
+    {
+        b->setColour (juce::TextButton::buttonColourId, theme::panelAlt);
+        b->setColour (juce::TextButton::textColourOffId, theme::text);
+        b->setColour (juce::TextButton::buttonOnColourId, theme::amber);
+        b->setColour (juce::TextButton::textColourOnId, theme::bgDeep);
+        b->setWantsKeyboardFocus (false);
+    }
+    presetBox.onChange = [this] { loadPresetId (presetBox.getSelectedId()); };
+    presetSaveB.onClick = [this] { savePreset(); };
+    presetDelB.onClick = [this] { deletePreset(); };
+    refreshPresetList();
+    addAndMakeVisible (presetL);
+    addAndMakeVisible (presetBox);
+    addAndMakeVisible (presetSaveB);
+    addAndMakeVisible (presetDelB);
+
+    // SET-knapp (innstillinger: MIDI root per deck, POLY, HQ-sat)
+    settingsB.setTooltip ("Settings: MIDI pitch root per deck, POLY mode, HQ saturation (2x)");
+    settingsB.setColour (juce::TextButton::buttonColourId, theme::panelAlt);
+    settingsB.setColour (juce::TextButton::textColourOffId, theme::text);
+    settingsB.setWantsKeyboardFocus (false);
+    settingsB.onClick = [this] { settingsPanel->setVisible (! settingsPanel->isVisible()); };
+    addAndMakeVisible (settingsB);
+
+    // --- verdi-boble (vises mens man drar en slider) ---
+    dragBubble.setColour (juce::Label::backgroundColourId, theme::panelAlt.withAlpha (0.95f));
+    dragBubble.setColour (juce::Label::outlineColourId, theme::amber);
+    dragBubble.setColour (juce::Label::textColourId, theme::text);
+    dragBubble.setFont (monoFont (9.0f, true));
+    dragBubble.setJustificationType (juce::Justification::centred);
+    dragBubble.setVisible (false);
+    dragBubble.setBorderSize (juce::BorderSize<int> (1));
+
+    // --- content-wrapper: alle kontrollere flyttes inn, editor skalerer ved zoom ---
+    designH = 30 + 2 * DeckStrip::totalH + 32 + MixerPanel::height + 4;
+    content = std::make_unique<EditorContent> (*this);
+    for (int i = getNumChildComponents() - 1; i >= 0; --i)
+        content->addAndMakeVisible (*getChildComponent (i));
+    addAndMakeVisible (*content);
+    settingsPanel = std::make_unique<SettingsPanel> (proc);
+    settingsPanel->build();
+    content->addAndMakeVisible (*settingsPanel); // over resten, under boblen
+    settingsPanel->setVisible (false);           // lukket som default — åpnes med SET
+    content->addAndMakeVisible (dragBubble); // øverst
+    content->setBounds (0, 0, designW, designH);
+
+    setSize (designW, designH); // 2x2 decks + mikser nederst
+    setResizable (true, true);    // brukeren kan endre størrelse -> zoom (aspect låst under)
+    if (auto* c = getConstrainer())
+    {
+        c->setFixedAspectRatio ((double) designW / (double) designH);
+        c->setMinimumSize (designW / 2, designH / 2);
+        c->setMaximumSize (designW * 3, designH * 3);
+    }
+    // tilpass start-størrelse til skjermen, så hele GUI-en er synlig med én gang
+    if (auto* disp = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+    {
+        const auto area = disp->userArea;
+        const float sMax = juce::jmin ((area.getWidth() - 40.0f) / (float) designW,
+                                       (area.getHeight() - 120.0f) / (float) designH);
+        if (sMax < 1.0f)
+            setSize (juce::jmax (designW / 2, (int) (designW * juce::jmax (0.5f, sMax))),
+                     juce::jmax (designH / 2, (int) (designH * juce::jmax (0.5f, sMax))));
+    }
     startTimerHz (30);
 }
 
@@ -1299,6 +1661,7 @@ juce::Slider& TapeDeckVstEditor::addRotary (juce::Component& parent, const juce:
     auto& slider = k->slider;
     parent.addAndMakeVisible (*k);
     ownedKnobs.push_back (std::move (k));
+    registerDrag (slider, id);
     return slider;
 }
 
@@ -1340,16 +1703,129 @@ juce::Slider& TapeDeckVstEditor::addFader (juce::Component& parent, const juce::
     ownedFaders.push_back (std::move (s));
     sliderAttachments.push_back (std::make_unique<juce::SliderParameterAttachment> (
         *dynamic_cast<juce::RangedAudioParameter*> (proc.apvts->getParameter (id)), raw));
+    registerDrag (raw, id);
     return raw;
+}
+
+//==============================================================================
+// Verdi-boble mens man drar: viser gjeldende verdi over slideren
+//==============================================================================
+void TapeDeckVstEditor::registerDrag (juce::Slider& s, const juce::String& id)
+{
+    dragSliders.push_back ({ &s, id });
+    s.onDragStart = [this, &s] { dragging = &s; dragBubble.setVisible (true); updateBubble(); };
+    s.onDragEnd   = [this, &s] { if (dragging == &s) { dragging = nullptr; dragBubble.setVisible (false); } };
+}
+
+void TapeDeckVstEditor::updateBubble()
+{
+    if (dragging == nullptr || content == nullptr)
+        return;
+    juce::String id;
+    for (auto& p : dragSliders)
+        if (p.first == dragging) { id = p.second; break; }
+    const double v = dragging->getValue();
+    juce::String t;
+    if (id.endsWith ("outfader") || id.endsWith ("_vol"))
+        t = v <= 0.001 ? "-inf dB" : juce::String (-60.0 + 60.0 * v, 1) + " dB";
+    else
+        t = juce::String (v, 2);
+    dragBubble.setText (t, juce::dontSendNotification);
+    auto r = content->getLocalArea (dragging, dragging->getLocalBounds());
+    dragBubble.setBounds (juce::jlimit (0, designW - 80, r.getCentreX() - 40),
+                          juce::jmax (0, r.getY() - 22), 80, 18);
+    dragBubble.toFront (false);
+}
+
+//==============================================================================
+// Presets — "Init" (factory) + brukerspesifikke .tdpreset-filer i bruker-mappen
+//==============================================================================
+juce::File TapeDeckVstEditor::presetDir() const
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+        .getChildFile ("TapeDeck").getChildFile ("Presets");
+}
+
+void TapeDeckVstEditor::refreshPresetList()
+{
+    presetFiles.clear();
+    auto dir = presetDir();
+    if (dir.isDirectory())
+    {
+        auto files = dir.findChildFiles (juce::File::findFiles, false, "*.tdpreset");
+        files.sort();
+        for (auto& f : files)
+            presetFiles.push_back (f);
+    }
+    const int sel = presetBox.getSelectedId();
+    presetBox.clear();
+    presetBox.addItem ("Init", 1);
+    for (size_t i = 0; i < presetFiles.size(); ++i)
+        presetBox.addItem (presetFiles[i].getFileNameWithoutExtension(), (int) i + 2);
+    presetBox.setSelectedId (sel >= 1 && sel <= (int) presetFiles.size() + 1 ? sel : 1,
+                             juce::dontSendNotification);
+}
+
+void TapeDeckVstEditor::loadPresetId (int id)
+{
+    if (id == 1)
+        proc.apvts->replaceState (defaultState);
+    else if (id >= 2 && (size_t) (id - 2) < presetFiles.size())
+        if (auto xml = juce::XmlDocument::parse (presetFiles[(size_t) (id - 2)]))
+            proc.apvts->replaceState (juce::ValueTree::fromXml (*xml));
+}
+
+void TapeDeckVstEditor::savePreset()
+{
+    auto* w = new juce::AlertWindow ("Save preset", "Preset name:", juce::MessageBoxIconType::NoIcon);
+    w->addTextEditor ("name", "", "Preset name", false);
+    w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([this, w] (int result) {
+        if (result != 1)
+            return;
+        const auto name = w->getTextEditorContents ("name").trim();
+        if (name.isEmpty())
+            return;
+        auto state = proc.apvts->copyState();
+        state.setProperty ("presetName", name, nullptr);
+        auto f = presetDir().getChildFile (name + ".tdpreset");
+        f.getParentDirectory().createDirectory();
+        f.replaceWithText (state.toXmlString(), false, false);
+        refreshPresetList();
+        for (int i = 0; i < presetBox.getNumItems(); ++i)
+            if (presetBox.getItemText (i) == name)
+            {
+                presetBox.setSelectedId (i + 1, juce::dontSendNotification);
+                break;
+            }
+    }), true);
+}
+
+void TapeDeckVstEditor::deletePreset()
+{
+    const int id = presetBox.getSelectedId();
+    if (id >= 2 && (size_t) (id - 2) < presetFiles.size())
+    {
+        presetFiles[(size_t) (id - 2)].deleteFile();
+        refreshPresetList();
+        presetBox.setSelectedId (1, juce::sendNotification);
+    }
 }
 
 void TapeDeckVstEditor::paint (juce::Graphics& g)
 {
+    g.fillAll (theme::bgDeep);
+}
+
+// kalles av EditorContent — content har alltid design-størrelse, så tegning blir identisk ved alle zoom
+void TapeDeckVstEditor::paintContent (juce::Graphics& g, juce::Rectangle<int> bounds)
+{
     using namespace theme;
     g.fillAll (bgDeep);
 
-    // toppbjælke: transformator-symbol + tittel
-    auto top = getLocalBounds().removeFromTop (34);
+    // toppbjælke: transformator-symbol + tittel (+ presets helt høyre, layout i layoutContent)
+    auto top = bounds.removeFromTop (34);
     theme::drawTransformerSymbol (g, top.removeFromLeft (30).toFloat().reduced (3.0f), amber);
     g.setFont (monoFont (13.0f, true));
     g.setColour (amber);
@@ -1357,14 +1833,28 @@ void TapeDeckVstEditor::paint (juce::Graphics& g)
     g.setFont (monoFont (9.0f));
     g.setColour (textDim);
     g.drawText ("4 decks | routing matrix | preamp 1073/1081 per deck | VOL mixer + master comp",
-               top, juce::Justification::centredLeft);
+               top.withWidth (juce::jmax (0, top.getWidth() - 360)), juce::Justification::centredLeft);
 }
 
 void TapeDeckVstEditor::resized()
 {
-    auto r = getLocalBounds().reduced (8);
+    if (constraining || content == nullptr)
+        return;
+    // aspect-låst zoom: skaler content slik at hele designet alltid er synlig
+    const float s = juce::jmin (getWidth() / (float) designW, getHeight() / (float) designH);
+    constraining = true;
+    setSize (juce::jmax (80, (int) std::round (designW * s)),
+             juce::jmax (80, (int) std::round (designH * s)));
+    constraining = false;
+    content->setBounds (0, 0, designW, designH);
+    content->setTransform (juce::AffineTransform::scale (s));
+}
 
-    auto top = r.removeFromTop (30); // tittel-rad (tegnes i paint)
+void TapeDeckVstEditor::layoutContent (juce::Rectangle<int> area)
+{
+    auto r = area.reduced (8);
+
+    auto top = r.removeFromTop (30); // tittel-rad (tegnes i paintContent)
 
     // mikser-stripe nederst (volum + pan per deck)
     mixerPanel->setBounds (r.removeFromBottom (MixerPanel::height + 4));
@@ -1392,19 +1882,26 @@ void TapeDeckVstEditor::resized()
 
     // COMP-seksjon øverst i venstre kolonne: rad 1 = toggle + THR + W/D + kurve, rad 2 = RATIO/KNEE/MAKE
     compHead.setBounds (sect.removeFromTop (14));
-    auto comp = sect.removeFromTop (130);
-    auto cr1 = comp.removeFromTop (60);
+    auto comp = sect.removeFromTop (146);
+    auto cr1 = comp.removeFromTop (66);
     mcB.setBounds (cr1.getX() + 6, cr1.getY() + 4, 52, 22);
-    placeKnob ("mc_thr",  { cr1.getX() + 62,  cr1.getY(), 64, 60 });
-    placeKnob ("mc_wet",  { cr1.getX() + 130, cr1.getY(), 64, 60 });
-    compGraph->setBounds (cr1.getX() + 198, cr1.getY(), 74, 60); // grafen får resten av raden
+    placeKnob ("mc_thr",  { cr1.getX() + 62,  cr1.getY(), 64, 66 });
+    placeKnob ("mc_wet",  { cr1.getX() + 130, cr1.getY(), 64, 66 });
+    compGraph->setBounds (cr1.getX() + 198, cr1.getY(), cr1.getWidth() - 202, 66); // større graf
     auto cr2 = comp;
     placeKnob ("mc_ratio", { cr2.getX() + 6,   cr2.getY(), 76, cr2.getHeight() });
     placeKnob ("mc_knee",  { cr2.getX() + 86,  cr2.getY(), 76, cr2.getHeight() });
     placeKnob ("mc_gain",  { cr2.getX() + 166, cr2.getY(), 76, cr2.getHeight() });
 
     // hjelpetekst i midten
-    infoL.setBounds (sect.removeFromTop (44).reduced (2, 2));
+    infoL.setBounds (sect.removeFromTop (36).reduced (2, 2));
+
+    // master-karakter-rad under hjelpeteksten: X-TALK + TONE + WIDTH + HUM
+    auto xtRow = sect.removeFromTop (52);
+    placeKnob ("xtalk", { xtRow.getX() + 4,   xtRow.getY(), 62, 52 });
+    placeKnob ("tone",  { xtRow.getX() + 70,  xtRow.getY(), 62, 52 });
+    placeKnob ("width", { xtRow.getX() + 136, xtRow.getY(), 62, 52 });
+    placeKnob ("hum",   { xtRow.getX() + 202, xtRow.getY(), 62, 52 });
 
     // nederst: MASTER-fader rett ved siden av OUT-målerne — like høy som meteret
     auto bottom = sect;
@@ -1423,6 +1920,18 @@ void TapeDeckVstEditor::resized()
         strips[(size_t) i]->setBounds (body.getX() + col * sw + 4, body.getY() + row * (sh + 4),
                                        sw - 8, sh);
     }
+
+    // preset-rad øverst til høyre i tittel-raden (+ SET-knapp for innstillinger)
+    const int rx = r.getRight();
+    presetDelB.setBounds (rx - 38, top.getY() + 5, 34, 20);
+    presetSaveB.setBounds (rx - 78, top.getY() + 5, 36, 20);
+    presetBox.setBounds (rx - 212, top.getY() + 5, 130, 20);
+    presetL.setBounds (rx - 262, top.getY() + 8, 46, 14);
+    settingsB.setBounds (rx - 316, top.getY() + 5, 48, 20);
+
+    // innstillings-panel: i venstre kolonne (over matrise/comp-området), dekker aldri dekkene
+    if (settingsPanel != nullptr)
+        settingsPanel->setBounds (left.getX(), left.getY(), matrixW - 8, 300);
 }
 
 void TapeDeckVstEditor::timerCallback()
@@ -1435,6 +1944,9 @@ void TapeDeckVstEditor::timerCallback()
         meterPanel->latchClip();
     compGraph->repaint(); // overføringskurve følger THR/RATIO/KNEE
     mixerPanel->repaint(); // mikser-meter (L/R + peak-hold)
+    matrix->repaint();     // aktive rute-linjer følger tilkoblinger
+    if (settingsPanel != nullptr && settingsPanel->isVisible())
+        settingsPanel->syncAll();
     // PAN-knottene på hvert deck er kun aktive ved stereo utgang (tooltip = d{i}_pan ...)
     const bool stereo = proc.getBusesLayout().getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
     for (auto& k : ownedKnobs)
@@ -1442,6 +1954,8 @@ void TapeDeckVstEditor::timerCallback()
             if (kn->slider.getTooltip().contains ("_pan"))
                 kn->slider.setEnabled (stereo);
     // (MIDI-statusvisning fjernet fra GUI — MIDI-logikk ligger fortsatt i prosessoren)
+    if (dragging != nullptr)
+        updateBubble(); // verdi-boble følger mens man drar
 }
 
 } // namespace tr
